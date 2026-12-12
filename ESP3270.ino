@@ -2758,6 +2758,9 @@ static void hostWrite(const uint8_t* d, int dn, bool erase) {
         setFA(ba, basic, fg, hl); ba = (ba + 1) % N; break;
       }
       case 0x28: { // SA
+        // An order cut off by the end of the record is dropped: reading its
+        // parameters would run past the data into stale or foreign memory.
+        if (i + 1 >= dn) { Serial.println("3270 RX WARNING: truncated SA order"); i = dn; break; }
         uint8_t t = d[i], v = d[i + 1]; i += 2;
         if (t == 0x00) { curFg = curHl = 0; }
         else if (t == 0x41) curHl = (v == 0) ? 0 : v;
@@ -2767,7 +2770,8 @@ static void hostWrite(const uint8_t* d, int dn, bool erase) {
       case 0x2C: { // MF
         int cnt = (i < dn) ? d[i] : 0; i++;
         if (isFA(ba)) {
-          for (int k = 0; k < cnt; k++, i += 2) {
+          // Stop at the end of the record even if the host's pair count says more.
+          for (int k = 0; k < cnt && i + 1 < dn; k++, i += 2) {
             uint8_t t = d[i], v = d[i + 1];
             if (t == 0xC0) fab[ba] = 0x80 | (v & 0x3F);
             else if (t == 0x41) xhl[ba] = v; else if (t == 0x42) xfg[ba] = v;
@@ -2786,6 +2790,10 @@ static void hostWrite(const uint8_t* d, int dn, bool erase) {
         break;
       }
       case 0x3C: { // RA
+        // needs 2 address bytes + 1 character (+1 more after a GE prefix)
+        if (i + 2 >= dn || (d[i + 2] == 0x08 && i + 3 >= dn)) {
+          Serial.println("3270 RX WARNING: truncated RA order"); i = dn; break;
+        }
         int stop = decodeAddr(d[i], d[i + 1]); i += 2;
         uint8_t ch = d[i++];
         if (ch == 0x08) ch = d[i++];
@@ -2794,6 +2802,7 @@ static void hostWrite(const uint8_t* d, int dn, bool erase) {
         break;
       }
       case 0x12: { // EUA
+        if (i + 1 >= dn) { Serial.println("3270 RX WARNING: truncated EUA order"); i = dn; break; }
         int stop = decodeAddr(d[i], d[i + 1]); i += 2;
         int cnt = (stop - ba + N) % N; if (cnt == 0) cnt = N;
         int f = fieldStart(ba); uint8_t at = (f >= 0) ? (fab[f] & 0x3F) : 0;
@@ -2868,9 +2877,24 @@ static void handleWSF(const uint8_t* d, int n) {
     if (len == 0) len = n - i;
     if (len < 3 || i + len > n) break;
     uint8_t id = d[i + 2];
-    if (id == 0x01 && len >= 5 && d[i + 4] >= 0x02) sendQueryReply();            // Read Partition: Query / Query List
+    if (id == 0x01 && len >= 5) {                                                   // Read Partition
+      // type byte: 02 Query, 03 Query List, F2 Read Buffer, F6/6E Read Modified (All)
+      uint8_t type = d[i + 4];
+      if (type == 0x02 || type == 0x03) sendQueryReply();
+      else if (type == 0xF2) sendScreen(AID_NONE, 2);
+      else if (type == 0xF6 || type == 0x6E) sendScreen(AID_NONE, 1);
+    }
     else if (id == 0x03) { clearBuffer(); setCursor(0); markAll(); }               // Erase/Reset
-    else if (id == 0x40 && len >= 5) processCommand(d + i + 4, len - 4);           // Outbound 3270DS
+    else if (id == 0x40 && len >= 5) {                                              // Outbound 3270DS
+      // Only Write, Erase/Write (Alternate) and Erase All Unprotected are valid
+      // here. Passing anything else (e.g. a nested WSF) to processCommand let a
+      // host recurse without limit and crash the board with a stack overflow.
+      uint8_t c = d[i + 4];
+      bool writeCmd = c == 0x01 || c == 0xF1 || c == 0x05 || c == 0xF5 || c == 0x0D ||
+                      c == 0x7E || c == 0x0F || c == 0x6F;
+      if (writeCmd) processCommand(d + i + 4, len - 4);
+      else Serial.printf("WSF: ignored command %02X inside Outbound 3270DS\n", c);
+    }
     i += len;
   }
 }
@@ -2997,7 +3021,11 @@ static bool typeChar(uint8_t asc) {
     int d = fieldTail(cur);
     int last = (cur + d) % N;
     if (chb[last] != 0 && d > 0) { inhibit("X FIELD FULL"); return false; }
-    for (int i = d; i > 0; i--) chb[(cur + i) % N] = chb[(cur + i - 1) % N];
+    // move each character together with its own colour and highlight
+    for (int i = d; i > 0; i--) {
+      int to = (cur + i) % N, from = (cur + i - 1) % N;
+      chb[to] = chb[from]; xfg[to] = xfg[from]; xhl[to] = xhl[from];
+    }
     for (int i = 0; i <= d; i++) touch(cur + i);
   }
   chb[cur] = e; xfg[cur] = 0; xhl[cur] = 0;
@@ -3013,8 +3041,12 @@ static bool deleteChar() {
   int f = fieldStart(cur);
   if (isFA(cur) || (f >= 0 && (fab[f] & 0x20))) { inhibit("X PROTECTED"); return false; }
   int d = fieldTail(cur);
-  for (int i = 0; i < d; i++) chb[(cur + i) % N] = chb[(cur + i + 1) % N];
-  chb[(cur + d) % N] = 0;
+  // move each character together with its own colour and highlight
+  for (int i = 0; i < d; i++) {
+    int to = (cur + i) % N, from = (cur + i + 1) % N;
+    chb[to] = chb[from]; xfg[to] = xfg[from]; xhl[to] = xhl[from];
+  }
+  chb[(cur + d) % N] = 0; xfg[(cur + d) % N] = 0; xhl[(cur + d) % N] = 0;
   if (f >= 0) fab[f] |= 1;
   for (int i = 0; i <= d; i++) touch(cur + i);
   return true;
