@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 2.4 (Build61)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 2.6 (Build62)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -114,6 +114,13 @@
 #include "esp_heap_caps.h"  // DMA-capable/internal RAM diagnostics
 #include "fabgl.h"
 #include "ping/ping_sock.h"   // ESP-IDF ICMP ping (Alt+F9)
+#include "libssh_esp32.h"     // SSH client (Alt+F6) and SSH admin server (port 22)
+#include <libssh/libssh.h>
+#include <libssh/server.h>
+#include "lwip/sockets.h"     // listening socket of the SSH admin server
+#include "mbedtls/sha256.h"   // admin password hash
+#include "freertos/stream_buffer.h"
+#define ESP3270_VERSION "2.6"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -346,7 +353,8 @@ static bool     netTxFailed = false; // a send was cut short: the session is bro
 enum { OV_NONE, OV_INFO, OV_CALC, OV_PING };
 // Alt+F8: full-screen VT100 telnet session beside the 3270 session.
 static bool vtMode = false;          // the VT100 screen is shown
-static void enterVt();
+enum { VP_TELNET, VP_SSH };           // VT100 screen session kinds (Alt+F8 / Alt+F6)
+static void enterVt(uint8_t proto);
 static void leaveVt();
 static void vtService();
 static void vtKey(const VirtualKeyItem& k);
@@ -2637,6 +2645,9 @@ static uint8_t cfgBellVolume = 100;      // 0-100 percent; saved
 static uint8_t cfgAspect = 0;            // display aspect, index into ASPECT_MODE; saved
 // A new aspect is tried first and kept only if confirmed with Y; otherwise it
 // reverts, so a monitor that can't show the mode never leaves a dark screen.
+static char admSalt[17] = "", admHash[65] = "";   // SSH admin password (hash); empty = server off
+static void admLoad();
+static void admSetPassword(const char* pw);
 static bool     aspectPending = false;
 static uint8_t  aspectPrev = 0;
 static uint32_t aspectDeadline = 0;
@@ -3219,7 +3230,8 @@ static void handleKey(const VirtualKeyItem& k) {
   if (vtMode) { vtKey(k); return; }      // the VT100 screen takes every key
   if ((KALT(k) && k.vk == VK_F12) || (k.CTRL && KALT(k) && k.vk == VK_W)) { openMenu(); return; }
   // Pop-ups work even while the keyboard is locked; while one is open it takes every key.
-  if (KALT(k) && k.vk == VK_F8) { enterVt(); return; }
+  if (KALT(k) && k.vk == VK_F8) { enterVt(VP_TELNET); return; }
+  if (KALT(k) && k.vk == VK_F6) { enterVt(VP_SSH); return; }
   if (KALT(k) && k.vk == VK_F9) { if (overlay == OV_PING) closeOverlay(); else openOverlay(OV_PING); return; }
   if (KALT(k) && k.vk == VK_F11) { if (overlay == OV_INFO) closeOverlay(); else openOverlay(OV_INFO); return; }
   if (KALT(k) && k.vk == VK_F10) { if (overlay == OV_CALC) closeOverlay(); else openOverlay(OV_CALC); return; }
@@ -3475,6 +3487,7 @@ static void loadConfig() {
   { int r = prefs.getUChar("rows", 32); cfgRows = (r == 24 || r == 32 || r == 43) ? r : 32; }   // default: 32 rows (IBM-3278-3-E)
   cfgFont = prefs.getUChar("termfont", 1); if (cfgFont > 2) cfgFont = 1;
   cfgAspect = prefs.getUChar("aspect", 0); if (cfgAspect > 2) cfgAspect = 0;
+  admLoad();
   cfgAlarm = (prefs.getUChar("alarm", 0) == 1) ? 1 : 0;
   cfgKeyClick = prefs.getBool("keyclick", true);  // older configurations default to ON
   { uint16_t hz = prefs.getUShort("kcfreq", 450); cfgKeyClickHz = (hz >= 100 && hz <= 2000) ? hz : 450; }
@@ -3544,7 +3557,8 @@ static void saveWifiConfig() {
 // Menu
 // ---------------------------------------------------------------------------
 enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS };
-enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT };
+enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT, TG_ADMPW, TG_ADMPW2 };
+static char admPend[64] = "";      // first entry of a new admin password
 constexpr int MAXSCAN = 24, SHOWSCAN = 16;
 
 static uint8_t  mstate = M_CONN;
@@ -3581,8 +3595,9 @@ static void mline(int row, const char* s, Color fg = Color::White, Color bg = Co
 
 // ---- WiFi scan (non-blocking) ----
 // Fixed entries after the saved connections in the connection menu:
-// 0 add, 1 delete, 2 WiFi, 3-9 settings, 10 keyboard map (+11 resume, 12 disconnect).
-constexpr int MENU_FIXED = 11;
+// 0 add, 1 delete, 2 WiFi, 3-9 settings, 10 SSH admin password, 11 keyboard map
+// (+12 resume, 13 disconnect).
+constexpr int MENU_FIXED = 12;
 
 // Thin horizontal separator at the top edge of menu text row 'row'. Rows are
 // taller than the font, so the top pixel line is spacing and the line never
@@ -3913,8 +3928,14 @@ static void itemLabel(int i, char* out, size_t n) {
     case 7:  snprintf(out, n, "[ Click frequency: %u Hz - Enter/Left/Right ]", (unsigned)cfgKeyClickHz); break;
     case 8:  snprintf(out, n, "[ Click duration: %u ms - Enter/Left/Right ]", (unsigned)cfgKeyClickMs); break;
     case 9:  snprintf(out, n, "[ Display aspect: %s - Enter/Left/Right ]", ASPECT_NAME[cfgAspect]); break;
-    case 10: snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
-    case 11: snprintf(out, n, "[ Resume session ]"); break;
+    case 10:
+      if (!admHash[0]) snprintf(out, n, "[ SSH admin server: off (no password) - Enter to set a password ]");
+      else if (WiFi.status() == WL_CONNECTED)
+        snprintf(out, n, "[ SSH admin server: on - ssh admin@%s - Enter to change ]", WiFi.localIP().toString().c_str());
+      else snprintf(out, n, "[ SSH admin server: on (waiting for WiFi) - Enter to change ]");
+      break;
+    case 11: snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
+    case 12: snprintf(out, n, "[ Resume session ]"); break;
     default: snprintf(out, n, "[ Disconnect session ]"); break;
   }
 }
@@ -3924,11 +3945,17 @@ static void drawMenu() {
   const Color selFg = Color::Black, selBg = Color::BrightGreen;
   char b[110];
   canvas.setBrushColor(Color::Black); canvas.clear();
-  mline(0, mstate == M_CONN || mstate == M_DELCONF ? "TN3270 - Connections" :
-           mstate == M_KEYS ? "TN3270 - Keyboard map" : "TN3270 - Setup",
-        Color::BrightWhite, Color::Blue);
-
   bool wup = (WiFi.status() == WL_CONNECTED);
+  {
+    // Title on the left, the board's own IP address on the right (77 chars + mline's leading space)
+    const char* title = mstate == M_CONN || mstate == M_DELCONF ? "TN3270 - Connections" :
+                        mstate == M_KEYS ? "TN3270 - Keyboard map" : "TN3270 - Setup";
+    char ipb[32];
+    if (wup) snprintf(ipb, sizeof ipb, "Board IP %s", WiFi.localIP().toString().c_str());
+    else strlcpy(ipb, "Board IP: no WiFi", sizeof ipb);
+    snprintf(b, sizeof b, "%-45s%32s", title, ipb);
+    mline(0, b, Color::BrightWhite, Color::Blue);
+  }
 
   switch (mstate) {
     case M_CONN: {
@@ -3958,18 +3985,29 @@ static void drawMenu() {
         else           snprintf(b, sizeof b, "Session : none");
         mline(3, b, Color::BrightCyan);
       }
-      for (int i = 0; i < total; i++) {
+      // If the list is longer than the rows left above the message line, show
+      // a window of it that follows the selection (mscroll = first item shown).
+      static int mscroll = 0;
+      int vis = MROW_MSG - top;
+      if (total <= vis) mscroll = 0;
+      else {
+        if (csel < mscroll) mscroll = csel;
+        if (csel >= mscroll + vis) mscroll = csel - vis + 1;
+        if (mscroll > total - vis) mscroll = total - vis;
+      }
+      for (int i = mscroll; i < total && i < mscroll + vis; i++) {
         itemLabel(i, b, sizeof b);
         bool sel = (i == csel);
-        Color fg = Color::White;
-        mline(top + i, b, sel ? selFg : fg, sel ? selBg : Color::Black);
+        mline(top + i - mscroll, b, sel ? selFg : Color::White, sel ? selBg : Color::Black);
       }
       if (help) mline(MROW_HELP, "Up/Down Enter Left/Right   A add  E edit  D delete  W WiFi  K keys  Esc");
       // Separators: status | connections | add/delete/WiFi | settings | keyboard & session
       msep(top);
-      if (connCount > 0) msep(top + connCount);
-      msep(top + connCount + 3);
-      msep(top + connCount + 10);
+      const int groups[3] = {connCount, connCount + 3, connCount + 11};
+      for (int g : groups) {
+        int r = top + g - mscroll;
+        if (g > 0 && r > top && r < top + vis) msep(r);
+      }
       if (help) msep(MROW_HELP);
       break;
     }
@@ -4047,7 +4085,7 @@ static void drawMenu() {
         "Enter, keypad Enter, right Ctrl = ENTER      left Ctrl = RESET",
         "Tab / Shift+Tab = next / previous field      Home = first input field",
         "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
-        "Alt+F8 telnet  Alt+F9 ping  Alt+F10 calc  Alt+F11 info  Alt+F12 setup",
+        "Alt+ F6 ssh  F8 telnet  F9 ping  F10 calc  F11 info  F12 setup",
       };
       for (int i = 0; i < 6 && r + i < MROW_HELP; i++) mline(r + i, legend[i], Color::White);
       if (r > 2) msep(r);
@@ -4058,13 +4096,32 @@ static void drawMenu() {
   }
   if (mmsg[0]) mline(MROW_MSG, mmsg, Color::BrightWhite);
   msep(MROW_VER);                                 // version line
-  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version 2.4"); // centred credit and version
+  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version " ESP3270_VERSION); // centred credit and version
   mline(MROW_VER, b, Color::Cyan);
 }
 
 // ---- text entry finished ----
 static void finishText() {
   switch (ttarget) {
+    case TG_ADMPW:
+      if (!tlen) {
+        admSetPassword("");
+        snprintf(mmsg, sizeof mmsg, "SSH admin server turned off");
+        mstate = M_CONN;
+        return;
+      }
+      strlcpy(admPend, tbuf, sizeof admPend);
+      startText(TG_ADMPW2, "Type the new SSH admin password again:", "", 63, true);
+      return;
+    case TG_ADMPW2:
+      if (strcmp(admPend, tbuf)) snprintf(mmsg, sizeof mmsg, "The passwords did not match - nothing changed");
+      else {
+        admSetPassword(tbuf);
+        snprintf(mmsg, sizeof mmsg, "SSH admin password set - log in as admin on port 22");
+      }
+      memset(admPend, 0, sizeof admPend); memset(tbuf, 0, sizeof tbuf); tlen = 0;
+      mstate = M_CONN;
+      return;
     case TG_PASS:
       strlcpy(pendPass, tbuf, sizeof pendPass);
       startConnect();
@@ -4216,9 +4273,10 @@ static void menuKey(const VirtualKeyItem& k) {
             prefs.putUChar("kcdur", cfgKeyClickMs);
             snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
             break;
-          case 10: mstate = M_KEYS; break;
-          case 11: closeMenu(); return;
-          case 12: disconnectSession(); break;
+          case 10: startText(TG_ADMPW, "New SSH admin password (user 'admin'; leave empty to turn the server off):", "", 63, true); break;
+          case 11: mstate = M_KEYS; break;
+          case 12: closeMenu(); return;
+          case 13: disconnectSession(); break;
         }
       }
       break;
@@ -4458,7 +4516,7 @@ static void hostService() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 2.4 build 61 ===");
+  Serial.println("\n=== hercules_tn3270 version 2.6 build 62 ===");
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
   prefs.begin("tn3270", false);
@@ -4865,7 +4923,11 @@ static void pingKey(const VirtualKeyItem& k) {
 // ---------------------------------------------------------------------------
 constexpr int VT_ROWS = 24, VT_COLS = 80;
 static WiFiClient vtClient;
-static uint8_t vtStage = 0;            // 0 typing host, 1 typing port, 2 session (open or closed)
+// The VT100 screen carries one session at a time: telnet (Alt+F8) or SSH (Alt+F6).
+static uint8_t vtProto = VP_TELNET;
+constexpr uint8_t VT_SESSION = 3;      // vtStage: 0 host, 1 port, 2 user (SSH only), 3 session
+static uint8_t vtStage = 0;
+static char    vtUser[33] = "";
 static bool    vtUp = false;           // TCP connection open
 static char    vtHost[64] = "", vtPort[6] = "23";
 static char    vtMsg[64] = "";
@@ -4895,8 +4957,8 @@ static uint8_t vtTn = VT_TN_DATA, vtTnCmd = 0;
 static uint8_t vtSb[32]; static int vtSbLen = 0;
 static bool    vtCursorOn = true;
 
-// Alt+F8 once switches back to the 3270 screen; Alt+F8 twice within
-// VT_DOUBLE_MS closes the telnet session. Esc is never used for this:
+// Alt+F8 (or Alt+F6) once switches back to the 3270 screen; twice within
+// VT_DOUBLE_MS closes the telnet / SSH session. Esc is never used for this:
 // many host programs need it. The switch therefore waits until the
 // double-press window has passed (see vtService).
 constexpr uint32_t VT_DOUBLE_MS = 500;
@@ -4951,8 +5013,226 @@ static void vtReset() {
   vtPs = VS_TEXT;
 }
 
+// ---------------------------------------------------------------------------
+// SSH client (Alt+F6). libssh calls block, so each SSH session runs in its own
+// FreeRTOS task on core 0 (video and the main loop run on core 1). The task
+// talks to the VT100 screen only through two stream buffers:
+//   sshRx: text for the screen (host output plus the task's own prompts)
+//   sshTx: keystrokes typed on the VT100 screen
+// The host-key question and the password prompt are printed into the
+// terminal and answered there, the way OpenSSH does it.
+// ---------------------------------------------------------------------------
+constexpr uint32_t SSH_STACK = 40960, SSH_STACK_MIN = 28672;   // task stacks must be internal RAM
+static StreamBufferHandle_t sshRx = nullptr, sshTx = nullptr;
+static volatile bool sshAlive = false;  // client task running
+static volatile bool sshStop = false;   // the screen asks the client task to end
+static char sshHost[64], sshUser[33];
+static int  sshPort = 22;
+static bool libsshReady = false;
+
+// Stream buffer whose storage is in PSRAM when there is some (FreeRTOS would
+// otherwise take it from scarce internal RAM).
+static StreamBufferHandle_t makeStream(size_t size, StaticStreamBuffer_t* ctl) {
+  uint8_t* mem = (uint8_t*)heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!mem) { size = size > 2048 ? 2048 : size; mem = (uint8_t*)heap_caps_malloc(size + 1, MALLOC_CAP_8BIT); }
+  return mem ? xStreamBufferCreateStatic(size, 1, mem, ctl) : nullptr;
+}
+
+static bool sshInit() {
+  static StaticStreamBuffer_t rxCtl, txCtl;
+  if (!libsshReady) { libssh_begin(); libsshReady = true; }
+  if (!sshRx) sshRx = makeStream(16384, &rxCtl);
+  if (!sshTx) sshTx = makeStream(1024, &txCtl);
+  return sshRx && sshTx;
+}
+
+// Small string hash for short NVS key names (NVS keys are at most 15 chars).
+static uint32_t fnv1a(const char* s) {
+  uint32_t h = 2166136261u;
+  while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+  return h;
+}
+
+// ---- running inside the client task ----
+static void sshOut(const char* s, int n = -1) {
+  if (n < 0) n = strlen(s);
+  while (n > 0 && !sshStop) {            // waits while the screen catches up
+    size_t w = xStreamBufferSend(sshRx, s, n, pdMS_TO_TICKS(100));
+    s += w; n -= w;
+  }
+}
+static void sshOutf(const char* fmt, ...) {
+  char b[200];
+  va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  sshOut(b);
+}
+
+// Read one line typed on the VT100 screen. echo = false for passwords.
+// Cursor keys and other escape sequences are ignored. Returns false if the
+// user pressed Ctrl+C or the session is being closed.
+static bool sshReadLine(char* out, int cap, bool echo) {
+  int len = 0;
+  bool esc = false, csi = false;
+  while (!sshStop) {
+    uint8_t c;
+    if (xStreamBufferReceive(sshTx, &c, 1, pdMS_TO_TICKS(100)) != 1) continue;
+    if (esc) {                           // skip ESC x, ESC [ ... final, ESC O x
+      if (!csi && (c == '[' || c == 'O')) { csi = true; continue; }
+      if (csi && (c < 0x40 || c > 0x7E)) continue;
+      esc = csi = false; continue;
+    }
+    if (c == 0x1B) { esc = true; continue; }
+    if (c == '\r' || c == '\n') { out[len] = 0; sshOut("\r\n"); return true; }
+    if (c == 0x03) { sshOut("^C\r\n"); return false; }
+    if (c == 0x7F || c == 0x08) { if (len) { len--; if (echo) sshOut("\b \b"); } continue; }
+    if (c >= 0x20 && c < 0x7F && len < cap - 1) { out[len++] = c; if (echo) sshOut((const char*)&c, 1); }
+  }
+  return false;
+}
+
+// Check the server's host key against the fingerprint remembered for
+// host:port. A new or changed key must be accepted by typing "yes".
+static bool sshCheckHostKey(ssh_session s) {
+  ssh_key key = nullptr;
+  if (ssh_get_server_publickey(s, &key) != SSH_OK) { sshOut("Could not get the host key.\r\n"); return false; }
+  unsigned char* hash = nullptr; size_t hlen = 0;
+  int rc = ssh_get_publickey_hash(key, SSH_PUBLICKEY_HASH_SHA256, &hash, &hlen);
+  const char* ktype = ssh_key_type_to_char(ssh_key_type(key));
+  ssh_key_free(key);
+  if (rc != 0) return false;
+  char* fp = ssh_get_fingerprint_hash(SSH_PUBLICKEY_HASH_SHA256, hash, hlen);   // "SHA256:..."
+  ssh_clean_pubkey_hash(&hash);
+  if (!fp) return false;
+
+  char id[80]; snprintf(id, sizeof id, "%s:%d", sshHost, sshPort);
+  char nk[16]; snprintf(nk, sizeof nk, "hk%08lx", (unsigned long)fnv1a(id));
+  Preferences p; p.begin("ssh", false);
+  String known = p.getString(nk, "");
+  bool ok = known.length() && known == fp;
+  if (!ok) {
+    if (known.length()) {
+      sshOut("\r\n@@@ WARNING: THE HOST KEY HAS CHANGED! @@@\r\n");
+      sshOut("Someone could be intercepting this connection, or the host was reinstalled.\r\n");
+    } else sshOutf("The authenticity of host '%s' can't be established.\r\n", id);
+    sshOutf("%s key fingerprint is %s\r\n", ktype ? ktype : "Host", fp);
+    sshOut("Are you sure you want to continue connecting (yes/no)? ");
+    char ans[8];
+    if (sshReadLine(ans, sizeof ans, true) && !strcasecmp(ans, "yes")) {
+      p.putString(nk, fp); ok = true;
+      sshOutf("Host key for '%s' remembered.\r\n", id);
+    } else sshOut("Host key not accepted.\r\n");
+  }
+  p.end();
+  ssh_string_free_char(fp);
+  return ok;
+}
+
+// Password or keyboard-interactive login, up to three tries.
+static bool sshAuth(ssh_session s) {
+  int rc = ssh_userauth_none(s, nullptr);
+  if (rc == SSH_AUTH_SUCCESS) return true;
+  if (rc == SSH_AUTH_ERROR) { sshOutf("Authentication error: %s\r\n", ssh_get_error(s)); return false; }
+  int methods = ssh_userauth_list(s, nullptr);
+  for (int attempt = 0; attempt < 3 && !sshStop; attempt++) {
+    if (methods & SSH_AUTH_METHOD_INTERACTIVE) {
+      rc = ssh_userauth_kbdint(s, nullptr, nullptr);
+      while (rc == SSH_AUTH_INFO && !sshStop) {
+        const char* name = ssh_userauth_kbdint_getname(s);
+        const char* inst = ssh_userauth_kbdint_getinstruction(s);
+        if (name && *name) sshOutf("%s\r\n", name);
+        if (inst && *inst) sshOutf("%s\r\n", inst);
+        int n = ssh_userauth_kbdint_getnprompts(s);
+        for (int i = 0; i < n; i++) {
+          char echo = 0;
+          const char* pr = ssh_userauth_kbdint_getprompt(s, i, &echo);
+          sshOut(pr ? pr : "Password: ");
+          char ans[128];
+          if (!sshReadLine(ans, sizeof ans, echo)) return false;
+          ssh_userauth_kbdint_setanswer(s, i, ans);
+          memset(ans, 0, sizeof ans);
+        }
+        rc = ssh_userauth_kbdint(s, nullptr, nullptr);
+      }
+    } else if (methods & SSH_AUTH_METHOD_PASSWORD) {
+      sshOutf("%s@%s's password: ", sshUser, sshHost);
+      char pw[128];
+      if (!sshReadLine(pw, sizeof pw, false)) return false;
+      rc = ssh_userauth_password(s, nullptr, pw);
+      memset(pw, 0, sizeof pw);
+    } else {
+      sshOut("The server allows no password login (public key only).\r\n");
+      return false;
+    }
+    if (rc == SSH_AUTH_SUCCESS) return true;
+    if (rc == SSH_AUTH_ERROR) { sshOutf("Authentication error: %s\r\n", ssh_get_error(s)); return false; }
+    sshOut("Permission denied, please try again.\r\n");
+  }
+  return false;
+}
+
+static void sshClientTask(void*) {
+  ssh_session s = ssh_new();
+  ssh_channel ch = nullptr;
+  if (!s) { sshOut("SSH: out of memory\r\n"); goto end; }
+  sshOutf("Connecting to %s port %d ...\r\n", sshHost, sshPort);
+  {
+    long timeout = 10; bool no = false; int verb = SSH_LOG_NOLOG;
+    ssh_options_set(s, SSH_OPTIONS_HOST, sshHost);
+    ssh_options_set(s, SSH_OPTIONS_PORT, &sshPort);
+    ssh_options_set(s, SSH_OPTIONS_USER, sshUser);
+    ssh_options_set(s, SSH_OPTIONS_TIMEOUT, &timeout);
+    ssh_options_set(s, SSH_OPTIONS_PROCESS_CONFIG, &no);     // there is no ~/.ssh/config here
+    ssh_options_set(s, SSH_OPTIONS_LOG_VERBOSITY, &verb);
+  }
+  if (ssh_connect(s) != SSH_OK) { sshOutf("Could not connect: %s\r\n", ssh_get_error(s)); goto end; }
+  if (!sshCheckHostKey(s) || !sshAuth(s)) goto end;
+  ch = ssh_channel_new(s);
+  if (!ch || ssh_channel_open_session(ch) != SSH_OK ||
+      ssh_channel_request_pty_size(ch, "vt100", VT_COLS, VT_ROWS) != SSH_OK ||
+      ssh_channel_request_shell(ch) != SSH_OK) {
+    sshOutf("Could not open a shell: %s\r\n", ssh_get_error(s));
+    goto end;
+  }
+  {
+    // Shuttle bytes both ways; sleep 10 ms only when neither side had data.
+    char buf[512];
+    while (!sshStop && ssh_channel_is_open(ch) && !ssh_channel_is_eof(ch)) {
+      bool idle = true;
+      int n = ssh_channel_read_nonblocking(ch, buf, sizeof buf, 0);
+      if (n == SSH_ERROR) break;
+      if (n > 0) { sshOut(buf, n); idle = false; }
+      size_t m = xStreamBufferReceive(sshTx, buf, sizeof buf, 0);
+      if (m > 0) { if (ssh_channel_write(ch, buf, m) == SSH_ERROR) break; idle = false; }
+      if (idle) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+  sshOut("\r\nConnection closed.\r\n");
+end:
+  if (ch) { ssh_channel_close(ch); ssh_channel_free(ch); }
+  if (s) { ssh_disconnect(s); ssh_free(s); }
+  Serial.printf("ssh client: session ended, stack headroom %u bytes\n", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  sshAlive = false;
+  vTaskDelete(nullptr);
+}
+
+// ---- main task ----
+static bool sshStart() {
+  if (sshAlive || !sshInit()) return false;
+  xStreamBufferReset(sshRx); xStreamBufferReset(sshTx);
+  strlcpy(sshHost, vtHost, sizeof sshHost);
+  strlcpy(sshUser, vtUser, sizeof sshUser);
+  sshPort = atoi(vtPort);
+  sshStop = false; sshAlive = true;
+  if (xTaskCreatePinnedToCore(sshClientTask, "sshc", SSH_STACK, nullptr, 1, nullptr, 0) == pdPASS ||
+      xTaskCreatePinnedToCore(sshClientTask, "sshc", SSH_STACK_MIN, nullptr, 1, nullptr, 0) == pdPASS) return true;
+  sshAlive = false;
+  return false;
+}
+
 static void vtSend(const char* d, int n) {
-  if (vtUp && vtClient.connected()) vtClient.write((const uint8_t*)d, n);
+  if (!vtUp) return;
+  if (vtProto == VP_SSH) { xStreamBufferSend(sshTx, d, n, 0); return; }   // to the SSH task
+  if (vtClient.connected()) vtClient.write((const uint8_t*)d, n);
 }
 static void vtSendStr(const char* d) { vtSend(d, strlen(d)); }
 
@@ -5170,6 +5450,21 @@ static void vtTelnetByte(uint8_t b) {
 // Read the telnet connection (also while the 3270 screen is shown).
 static void vtPump() {
   if (!vtUp) return;
+  if (vtProto == VP_SSH) {               // text from the SSH task; no telnet layer
+    uint8_t buf[256];
+    int budget = 4096;
+    size_t n;
+    while (budget > 0 && (n = xStreamBufferReceive(sshRx, buf, sizeof buf, 0)) > 0) {
+      for (size_t i = 0; i < n; i++) vtByte(buf[i]);
+      budget -= n;
+    }
+    if (!sshAlive && xStreamBufferIsEmpty(sshRx)) {   // the task has finished and all its text is shown
+      vtUp = false;
+      snprintf(vtMsg, sizeof vtMsg, "SSH session ended");
+      vtDirty[VT_ROWS] = true; vtDirty[vtY] = true;
+    }
+    return;
+  }
   if (!vtClient.connected() && !vtClient.available()) {
     vtUp = false; vtClient.stop();
     snprintf(vtMsg, sizeof vtMsg, "Connection closed by host");
@@ -5190,8 +5485,18 @@ static void vtPump() {
 static void vtConnect() {
   int port = atoi(vtPort);
   if (port < 1 || port > 65535) { snprintf(vtMsg, sizeof vtMsg, "Invalid port"); vtStage = 1; vtFormDirty = true; return; }
+  if (vtProto == VP_SSH) {
+    if (WiFi.status() != WL_CONNECTED) { snprintf(vtMsg, sizeof vtMsg, "No WiFi"); vtStage = VT_SESSION; vtDirty[VT_ROWS] = true; return; }
+    if (sshAlive) { snprintf(vtMsg, sizeof vtMsg, "The last SSH session is still closing - try again"); vtStage = VT_SESSION; vtDirty[VT_ROWS] = true; return; }
+    vtReset();
+    vtStage = VT_SESSION;
+    vtUp = sshStart();
+    if (!vtUp) snprintf(vtMsg, sizeof vtMsg, "Not enough memory for an SSH session");
+    vtDirty[VT_ROWS] = true;
+    return;
+  }
   vtReset();
-  vtStage = 2;
+  vtStage = VT_SESSION;
   snprintf(vtMsg, sizeof vtMsg, "Connecting to %.40s:%d ...", vtHost, port);
   vtDirty[VT_ROWS] = true;
   vtService();                           // show the message before the blocking connect
@@ -5219,14 +5524,23 @@ static void vtDrawForm() {
   vtFormDirty = false;
   char b[80];
   canvas.setBrushColor(Color::Black); canvas.clear();
-  mline(0, "VT100 Telnet", Color::BrightWhite, Color::Blue);
+  bool ssh = (vtProto == VP_SSH);
+  int key = ssh ? 6 : 8;
+  mline(0, ssh ? "SSH (VT100)" : "VT100 Telnet", Color::BrightWhite, Color::Blue);
   snprintf(b, sizeof b, "Host or IPv4 address : %s%s", vtHost, vtStage == 0 ? "_" : "");
   mline(3, b, vtStage == 0 ? Color::BrightGreen : Color::White);
   snprintf(b, sizeof b, "Port                 : %s%s", vtPort, vtStage == 1 ? "_" : "");
   mline(4, b, vtStage == 1 ? Color::BrightGreen : Color::White);
-  if (vtMsg[0]) mline(6, vtMsg, Color::BrightRed);
-  mline(9, "The 3270 session keeps running. Alt+F8 switches between the screens.", Color::BrightCyan);
-  mline(22, "Enter: next / connect   Bksp: delete   Esc or Alt+F8: back to 3270");
+  if (ssh) {
+    snprintf(b, sizeof b, "User                 : %s%s", vtUser, vtStage == 2 ? "_" : "");
+    mline(5, b, vtStage == 2 ? Color::BrightGreen : Color::White);
+  }
+  if (vtMsg[0]) mline(7, vtMsg, Color::BrightRed);
+  snprintf(b, sizeof b, "The 3270 session keeps running. Alt+F%d switches between the screens.", key);
+  mline(9, b, Color::BrightCyan);
+  if (ssh) mline(10, "The password and new host keys are asked for in the terminal.", Color::BrightCyan);
+  snprintf(b, sizeof b, "Enter: next / connect   Bksp: delete   Esc or Alt+F%d: back to 3270", key);
+  mline(22, b);
   msep(2); msep(22);
 }
 
@@ -5234,8 +5548,13 @@ static void vtDrawStatus() {
   vtDirty[VT_ROWS] = false;
   char b[80];
   // 77 characters: with mline's leading space the line ends at column 78
-  snprintf(b, sizeof b, "VT100 %-22.22s %-17.17s Alt+F8: 3270  Alt+F8 x2: close",
-           vtStage == 2 ? vtHost : "", vtUp ? "CONNECTED" : (vtStage == 2 ? "CLOSED" : ""));
+  char who[100];
+  if (vtProto == VP_SSH) snprintf(who, sizeof who, "%s@%s", vtUser, vtHost);
+  else strlcpy(who, vtHost, sizeof who);
+  int key = vtProto == VP_SSH ? 6 : 8;
+  snprintf(b, sizeof b, "%-5s %-22.22s %-17.17s Alt+F%d: 3270  Alt+F%d x2: close",
+           vtProto == VP_SSH ? "SSH" : "VT100", vtStage == VT_SESSION ? who : "",
+           vtUp ? "CONNECTED" : (vtStage == VT_SESSION ? "CLOSED" : ""), key, key);
   mline(VT_ROWS, b, Color::BrightWhite, Color::Blue);
   if (vtMsg[0] && !vtUp) mline(VT_ROWS - 1, vtMsg, Color::BrightRed);
 }
@@ -5261,7 +5580,7 @@ static void vtDrawRow(int r) {
 static void vtService() {
   // a single Alt+F8 whose double-press window has passed: switch to the 3270 screen
   if (vtAltF8At && millis() - vtAltF8At >= VT_DOUBLE_MS) { vtAltF8At = 0; leaveVt(); return; }
-  if (vtStage < 2) { if (vtFormDirty) vtDrawForm(); return; }
+  if (vtStage < VT_SESSION) { if (vtFormDirty) vtDrawForm(); return; }
   static uint32_t lastBlink = 0;
   static int lastCurY = 0;
   if (millis() - lastBlink > 530) { lastBlink = millis(); vtCursorOn = !vtCursorOn; vtDirty[vtY] = true; }
@@ -5270,7 +5589,14 @@ static void vtService() {
   if (vtDirty[VT_ROWS]) vtDrawStatus();
 }
 
-static void enterVt() {
+// proto: the screen asked for (Alt+F8 telnet, Alt+F6 SSH). An open session of
+// the other kind is shown instead; only one VT100 session runs at a time.
+static void enterVt(uint8_t proto) {
+  if (!vtUp && proto != vtProto) {
+    vtProto = proto;
+    vtStage = 0; vtMsg[0] = 0;
+    strlcpy(vtPort, proto == VP_SSH ? "22" : "23", sizeof vtPort);
+  }
   if (overlay != OV_NONE) closeOverlay();
   vtMode = true;
   applyVtFont();                         // 25 text rows: 24 for the VT100 + a status line
@@ -5287,13 +5613,15 @@ static void leaveVt() {
 }
 
 static void vtCloseSession() {
-  vtClient.stop(); vtUp = false;
+  if (vtProto == VP_SSH) sshStop = true;   // the task logs out and ends by itself
+  else vtClient.stop();
+  vtUp = false;
   snprintf(vtMsg, sizeof vtMsg, "Closed.  Enter: reconnect   N: new host   Alt+F8: 3270");
   vtDirty[VT_ROWS] = true; vtDirty[vtY] = true;
 }
 
 static void vtKey(const VirtualKeyItem& k) {
-  if (KALT(k) && k.vk == VK_F8) {
+  if (KALT(k) && (k.vk == VK_F8 || k.vk == VK_F6)) {
     if (vtUp && vtAltF8At && millis() - vtAltF8At < VT_DOUBLE_MS) {   // second press: disconnect
       vtAltF8At = 0;
       vtCloseSession();
@@ -5301,14 +5629,15 @@ static void vtKey(const VirtualKeyItem& k) {
     else leaveVt();                          // no session: nothing to disconnect, switch at once
     return;
   }
-  if (vtStage < 2) {                     // host / port form
-    char* f = vtStage == 0 ? vtHost : vtPort;
-    int cap = vtStage == 0 ? 63 : 5;
+  if (vtStage < VT_SESSION) {            // host / port (/ user) form
+    char* f = vtStage == 0 ? vtHost : vtStage == 1 ? vtPort : vtUser;
+    int cap = vtStage == 0 ? 63 : vtStage == 1 ? 5 : 32;
     int len = strlen(f);
     if (k.vk == VK_ESCAPE) { leaveVt(); return; }
     if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) {
       if (vtStage == 0) { if (len) { vtStage = 1; vtMsg[0] = 0; } }
-      else vtConnect();
+      else if (vtStage == 1 && vtProto == VP_SSH) vtStage = 2;
+      else if (len || vtStage == 1) vtConnect();
     } else if (k.vk == VK_BACKSPACE) { if (len) f[len - 1] = 0; }
     else if (!k.CTRL && k.ASCII > 0x20 && k.ASCII < 0x7F && len < cap) {
       if (vtStage == 1 && (k.ASCII < '0' || k.ASCII > '9')) return;
@@ -5339,7 +5668,9 @@ static void vtKey(const VirtualKeyItem& k) {
     case VK_F2: seq = "\x1bOQ"; break;
     case VK_F3: seq = "\x1bOR"; break;
     case VK_F4: seq = "\x1bOS"; break;
-    case VK_RETURN: case VK_KP_ENTER: vtSend("\r\0", 2); return;   // telnet newline: CR NUL
+    case VK_RETURN: case VK_KP_ENTER:   // telnet newline is CR NUL, SSH just CR
+      if (vtProto == VP_SSH) vtSend("\r", 1); else vtSend("\r\0", 2);
+      return;
     case VK_BACKSPACE: seq = "\x7f"; break;
     case VK_TAB:      seq = "\t"; break;
     case VK_ESCAPE:   seq = "\x1b"; break;
@@ -5397,8 +5728,425 @@ static void overlayTick() {
   if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing(); else drawCalc();
 }
 
+// ---------------------------------------------------------------------------
+// SSH admin server (port 22). Runs only while an admin password is set in
+// the setup menu. Log in with:  ssh admin@<board IP>
+// The listening socket is polled from the main loop; each accepted login
+// gets its own task, which ends when the admin logs out. Commands that read
+// or change settings are run by the main loop (admPoll), never by the SSH
+// task, so settings, flash and screen are only touched from one place.
+// ---------------------------------------------------------------------------
+static int admListenFd = -1;
+static int admFd = -1;                   // accepted socket handed to the task
+static volatile bool admAlive = false;
+static volatile bool admPending = false; // a command waits for the main loop
+static volatile bool admReboot = false;
+static uint32_t admRebootAt = 0;
+static char admCmd[160];
+static char* admOut = nullptr;           // command output (PSRAM when available)
+static int admOutCap = 0, admOutLen = 0;
+static SemaphoreHandle_t admDone = nullptr;
+
+// SHA-256 over salt + password, repeated so that guessing offline is slow.
+static void admHashPw(const char* salt, const char* pw, char out[65]) {
+  uint8_t h[32];
+  mbedtls_sha256_context c;
+  mbedtls_sha256_init(&c);
+  mbedtls_sha256_starts_ret(&c, 0);
+  mbedtls_sha256_update_ret(&c, (const uint8_t*)salt, strlen(salt));
+  mbedtls_sha256_update_ret(&c, (const uint8_t*)pw, strlen(pw));
+  mbedtls_sha256_finish_ret(&c, h);
+  for (int i = 0; i < 2000; i++) {
+    mbedtls_sha256_starts_ret(&c, 0);
+    mbedtls_sha256_update_ret(&c, h, 32);
+    mbedtls_sha256_finish_ret(&c, h);
+  }
+  mbedtls_sha256_free(&c);
+  for (int i = 0; i < 32; i++) sprintf(out + 2 * i, "%02x", h[i]);
+}
+
+static bool admCheckPassword(const char* pw) {
+  if (!admHash[0] || !pw) return false;
+  char h[65]; admHashPw(admSalt, pw, h);
+  uint8_t diff = 0;                      // compare without an early exit
+  for (int i = 0; i < 64; i++) diff |= (uint8_t)(h[i] ^ admHash[i]);
+  return diff == 0;
+}
+
+// Empty password: remove it, which turns the SSH server off.
+static void admSetPassword(const char* pw) {
+  Preferences p; p.begin("ssh", false);
+  if (!pw[0]) { admHash[0] = 0; p.remove("admhash"); p.remove("admsalt"); }
+  else {
+    uint8_t r[8]; esp_fill_random(r, sizeof r);
+    for (int i = 0; i < 8; i++) sprintf(admSalt + 2 * i, "%02x", r[i]);
+    char h[65]; admHashPw(admSalt, pw, h);
+    strlcpy(admHash, h, sizeof admHash);
+    p.putString("admsalt", admSalt); p.putString("admhash", admHash);
+  }
+  p.end();
+}
+
+static void admLoad() {
+  Preferences p; p.begin("ssh", true);
+  strlcpy(admSalt, p.getString("admsalt", "").c_str(), sizeof admSalt);
+  strlcpy(admHash, p.getString("admhash", "").c_str(), sizeof admHash);
+  p.end();
+  if (strlen(admHash) != 64) admHash[0] = 0;
+}
+
+// The server's own host key: Ed25519, made on first use and kept in flash.
+static ssh_key admHostKey() {
+  Preferences p; p.begin("ssh", false);
+  String b64 = p.getString("hostkey", "");
+  ssh_key k = nullptr;
+  if (b64.length() && ssh_pki_import_privkey_base64(b64.c_str(), nullptr, nullptr, nullptr, &k) == SSH_OK) { p.end(); return k; }
+  if (ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &k) != SSH_OK) { p.end(); return nullptr; }
+  char* out = nullptr;
+  if (ssh_pki_export_privkey_base64(k, nullptr, nullptr, nullptr, &out) == SSH_OK) { p.putString("hostkey", out); ssh_string_free_char(out); }
+  p.end();
+  return k;
+}
+
+// ---- command interpreter (main loop) ----
+static void ao(const char* fmt, ...) {
+  if (admOutLen >= admOutCap - 1) return;
+  va_list ap; va_start(ap, fmt);
+  int n = vsnprintf(admOut + admOutLen, admOutCap - admOutLen, fmt, ap);
+  va_end(ap);
+  if (n > 0) admOutLen = min(admOutCap - 1, admOutLen + n);
+}
+
+static void admHelp() {
+  ao("Commands:\n"
+     "  status                       board, WiFi and session state\n"
+     "  hosts                        list saved 3270 hosts\n"
+     "  addhost <name> <host> [port] add a 3270 host (port 3270 if left out)\n"
+     "  delhost <number>             delete a saved host\n"
+     "  set                          show settings\n"
+     "  set rows 24|32|43            3270 screen size (next connection)\n"
+     "  set font 1|2|3               1 IBM 3483, 2 IBM 3472, 3 FabGL Standard\n"
+     "  set alarm bell|flash         set bellvol 0-100\n"
+     "  set click on|off             set clickvol 0-100\n"
+     "  set aspect 4:3|16:10|16:9    display aspect\n"
+     "  wifi <ssid> [password]       WiFi network (used after reboot)\n"
+     "  passwd <new password>        change the admin password\n"
+     "  reboot                       restart the terminal\n"
+     "  exit                         log out\n");
+}
+
+static void admSettings() {
+  ao("rows     %d\nfont     %d (%s)\nalarm    %s\nbellvol  %u\nclick    %s\nclickvol %u\naspect   %s\nwifi     %s\n",
+     cfgRows, cfgFont == 1 ? 1 : cfgFont == 2 ? 2 : 3, fontName(), cfgAlarm ? "flash" : "bell",
+     (unsigned)cfgBellVolume, cfgKeyClick ? "on" : "off", (unsigned)cfgKeyClickVolume,
+     ASPECT_NAME[cfgAspect], cfgSsid[0] ? cfgSsid : "(not set)");
+}
+
+static int admPct(const char* v) { int n = atoi(v); return n < 0 ? 0 : n > 100 ? 100 : n; }
+
+static void admExec(char* line) {
+  admOutLen = 0; admOut[0] = 0;
+  char* argv[5]; int argc = 0;
+  for (char* t = strtok(line, " \t"); t && argc < 5; t = strtok(nullptr, " \t")) argv[argc++] = t;
+  if (!argc) return;
+  const char* c = argv[0];
+  if (!strcmp(c, "help") || !strcmp(c, "?")) admHelp();
+  else if (!strcmp(c, "status")) {
+    bool wup = WiFi.status() == WL_CONNECTED;
+    ao("ESP3270 by Centar, Extensions by Moshix - Version %s\n", ESP3270_VERSION);
+    ao("uptime   %lu min\n", (unsigned long)(millis() / 60000));
+    ao("WiFi     %s %s", cfgSsid[0] ? cfgSsid : "(not set)", wup ? "connected" : "not connected");
+    if (wup) ao(", IP %s, %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    ao("\n3270     %s", sessionUp ? "connected to " : "no session");
+    if (sessionUp) ao("%s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
+    ao("\nVT100    %s", vtUp ? (vtProto == VP_SSH ? "SSH to " : "telnet to ") : "no session");
+    if (vtUp) ao("%s", vtHost);
+    ao("\nmemory   internal %u bytes free, PSRAM %u bytes free\n",
+       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  }
+  else if (!strcmp(c, "hosts")) {
+    if (!connCount) ao("no saved hosts\n");
+    for (int i = 0; i < connCount; i++) ao("%2d  %-20s %s:%u\n", i + 1, saved[i].name, saved[i].host, (unsigned)saved[i].port);
+  }
+  else if (!strcmp(c, "addhost")) {
+    int port = argc >= 4 ? atoi(argv[3]) : 3270;
+    if (argc < 3) ao("usage: addhost <name> <host> [port]\n");
+    else if (connCount >= MAXCONN) ao("the host list is full (%d)\n", MAXCONN);
+    else if (port < 1 || port > 65535) ao("invalid port\n");
+    else {
+      SavedConn* s = &saved[connCount++];
+      strlcpy(s->name, argv[1], sizeof s->name);
+      strlcpy(s->host, argv[2], sizeof s->host);
+      s->port = port;
+      saveConns();
+      ao("added %d  %s %s:%d\n", connCount, s->name, s->host, port);
+    }
+  }
+  else if (!strcmp(c, "delhost")) {
+    int n = argc >= 2 ? atoi(argv[1]) : 0;
+    if (n < 1 || n > connCount) ao("usage: delhost <number>   (see 'hosts')\n");
+    else {
+      int i = n - 1;
+      ao("deleted %s\n", saved[i].name);
+      for (; i < connCount - 1; i++) saved[i] = saved[i + 1];
+      connCount--;
+      saveConns();
+      if (lastConn == n - 1) lastConn = -1; else if (lastConn > n - 1) lastConn--;
+      prefs.putChar("last", (int8_t)lastConn);
+      if (csel >= connCount + MENU_FIXED) csel = 0;
+    }
+  }
+  else if (!strcmp(c, "set")) {
+    if (argc < 3) { admSettings(); return; }
+    const char* k = argv[1]; const char* v = argv[2];
+    if (!strcmp(k, "rows") && (atoi(v) == 24 || atoi(v) == 32 || atoi(v) == 43)) {
+      cfgRows = atoi(v); prefs.putUChar("rows", (uint8_t)cfgRows); ao("rows %d (next connection)\n", cfgRows);
+    } else if (!strcmp(k, "font") && atoi(v) >= 1 && atoi(v) <= 3) {
+      cfgFont = atoi(v) == 3 ? 0 : atoi(v);
+      prefs.putUChar("termfont", cfgFont);
+      layoutFonts();
+      if (!menuMode && !vtMode) { applyFont(false); canvas.setBrushColor(Color::Black); canvas.clear(); markAll(); }
+      ao("font %s\n", fontName());
+    } else if (!strcmp(k, "alarm") && (!strcmp(v, "bell") || !strcmp(v, "flash"))) {
+      cfgAlarm = !strcmp(v, "flash"); prefs.putUChar("alarm", (uint8_t)cfgAlarm); ao("alarm %s\n", v);
+    } else if (!strcmp(k, "bellvol")) {
+      cfgBellVolume = admPct(v); prefs.putUChar("bellv", cfgBellVolume); ao("bellvol %u\n", (unsigned)cfgBellVolume);
+    } else if (!strcmp(k, "click") && (!strcmp(v, "on") || !strcmp(v, "off"))) {
+      cfgKeyClick = !strcmp(v, "on"); prefs.putBool("keyclick", cfgKeyClick); ao("click %s\n", v);
+    } else if (!strcmp(k, "clickvol")) {
+      cfgKeyClickVolume = admPct(v); prefs.putUChar("kcv", cfgKeyClickVolume); ao("clickvol %u\n", (unsigned)cfgKeyClickVolume);
+    } else if (!strcmp(k, "aspect")) {
+      int a = !strcmp(v, "4:3") ? 0 : !strcmp(v, "16:10") ? 1 : !strcmp(v, "16:9") ? 2 : -1;
+      if (a < 0) ao("use 4:3, 16:10 or 16:9\n");
+      else {
+        aspectPending = false; cfgAspect = a; prefs.putUChar("aspect", cfgAspect);
+        setAspectMode(cfgAspect);
+        if (menuMode) menuDirty = true;
+        else if (vtMode) { for (int r = 0; r <= VT_ROWS; r++) vtDirty[r] = true; vtFormDirty = true; }
+        else { invalidateRows(); markAll(); }
+        ao("aspect %s\n", ASPECT_NAME[a]);
+      }
+    } else ao("unknown setting or value - type 'help'\n");
+  }
+  else if (!strcmp(c, "wifi")) {
+    if (argc < 2) ao("usage: wifi <ssid> [password]\n");
+    else {
+      strlcpy(cfgSsid, argv[1], sizeof cfgSsid);
+      strlcpy(cfgPass, argc >= 3 ? argv[2] : "", sizeof cfgPass);
+      prefs.putString("ssid", cfgSsid); prefs.putString("pass", cfgPass);
+      ao("WiFi set to %s - type 'reboot' to use it\n", cfgSsid);
+    }
+  }
+  else if (!strcmp(c, "passwd")) {
+    if (argc < 2) ao("usage: passwd <new password>\n");
+    else { admSetPassword(argv[1]); ao("admin password changed\n"); }
+  }
+  else if (!strcmp(c, "reboot")) { ao("rebooting ...\n"); admReboot = true; admRebootAt = millis(); }
+  else ao("unknown command '%s' - type 'help'\n", c);
+  if (menuMode) menuDirty = true;
+}
+
+// Main loop: run a command the SSH task handed over, reboot when asked.
+static void admPoll() {
+  if (admPending) {
+    admExec(admCmd);
+    admPending = false;
+    xSemaphoreGive(admDone);
+  }
+  if (admReboot && millis() - admRebootAt > 800) ESP.restart();
+}
+
+// ---- running inside the SSH server task ----
+static void admWrite(ssh_channel ch, const char* s) {   // "\n" becomes "\r\n"
+  char b[256]; int n = 0;
+  for (; *s; s++) {
+    if (*s == '\n') b[n++] = '\r';
+    b[n++] = *s;
+    if (n > 250) { ssh_channel_write(ch, b, n); n = 0; }
+  }
+  if (n) ssh_channel_write(ch, b, n);
+}
+
+static void admRun(ssh_channel ch, const char* cmd) {
+  strlcpy(admCmd, cmd, sizeof admCmd);
+  admPending = true;
+  xSemaphoreTake(admDone, portMAX_DELAY);   // the main loop runs it
+  admWrite(ch, admOut);
+}
+
+static bool admAuth(ssh_session s) {
+  int fails = 0;
+  while (fails < 3) {
+    ssh_message m = ssh_message_get(s);     // NULL on timeout or disconnect
+    if (!m) return false;
+    if (ssh_message_type(m) == SSH_REQUEST_AUTH && ssh_message_subtype(m) == SSH_AUTH_METHOD_PASSWORD) {
+      const char* user = ssh_message_auth_user(m);
+      if (user && !strcmp(user, "admin") && admCheckPassword(ssh_message_auth_password(m))) {
+        ssh_message_auth_reply_success(m, 0);
+        ssh_message_free(m);
+        return true;
+      }
+      fails++;
+      vTaskDelay(pdMS_TO_TICKS(1500));      // slow down password guessing
+    }
+    ssh_message_auth_set_methods(m, SSH_AUTH_METHOD_PASSWORD);
+    ssh_message_reply_default(m);
+    ssh_message_free(m);
+  }
+  return false;
+}
+
+// Accept the session channel, then a pty / shell or a one-shot command.
+// Returns the channel; *cmd is set for "ssh admin@board <command>".
+static ssh_channel admOpen(ssh_session s, char* cmd, int cap) {
+  ssh_channel ch = nullptr;
+  cmd[0] = 0;
+  for (;;) {
+    ssh_message m = ssh_message_get(s);
+    if (!m) break;
+    int t = ssh_message_type(m), st = ssh_message_subtype(m);
+    if (!ch && t == SSH_REQUEST_CHANNEL_OPEN && st == SSH_CHANNEL_SESSION) {
+      ch = ssh_message_channel_request_open_reply_accept(m);
+    } else if (ch && t == SSH_REQUEST_CHANNEL && st == SSH_CHANNEL_REQUEST_SHELL) {
+      ssh_message_channel_request_reply_success(m); ssh_message_free(m);
+      return ch;
+    } else if (ch && t == SSH_REQUEST_CHANNEL && st == SSH_CHANNEL_REQUEST_EXEC) {
+      const char* c = ssh_message_channel_request_command(m);
+      strlcpy(cmd, c ? c : "", cap);
+      ssh_message_channel_request_reply_success(m); ssh_message_free(m);
+      return ch;
+    } else if (ch && t == SSH_REQUEST_CHANNEL && (st == SSH_CHANNEL_REQUEST_PTY || st == SSH_CHANNEL_REQUEST_ENV ||
+                                                  st == SSH_CHANNEL_REQUEST_WINDOW_CHANGE)) {
+      ssh_message_channel_request_reply_success(m);
+    } else ssh_message_reply_default(m);
+    ssh_message_free(m);
+  }
+  if (ch) ssh_channel_free(ch);
+  return nullptr;
+}
+
+// Line-editing command shell. Logs out on exit, Ctrl+D or 10 idle minutes.
+static void admShell(ssh_channel ch) {
+  char b[100];
+  snprintf(b, sizeof b, "\nESP3270 admin - version %s. Type 'help' for commands.\n", ESP3270_VERSION);
+  admWrite(ch, b);
+  admWrite(ch, "esp3270> ");
+  char line[150]; int len = 0;
+  bool esc = false, csi = false, lastCR = false;
+  uint32_t lastAct = millis();
+  while (ssh_channel_is_open(ch) && !ssh_channel_is_eof(ch)) {
+    char buf[64];
+    int n = ssh_channel_read_timeout(ch, buf, sizeof buf, 0, 250);
+    if (n == SSH_ERROR) break;
+    if (n == 0) {
+      if (millis() - lastAct > 600000) { admWrite(ch, "\nidle timeout\n"); break; }
+      continue;
+    }
+    lastAct = millis();
+    for (int i = 0; i < n; i++) {
+      uint8_t c = buf[i];
+      if (esc) {                            // ignore cursor keys and other sequences
+        if (!csi && (c == '[' || c == 'O')) { csi = true; continue; }
+        if (csi && (c < 0x40 || c > 0x7E)) continue;
+        esc = csi = false; continue;
+      }
+      if (c == 0x1B) { esc = true; continue; }
+      if (c == '\n' && lastCR) { lastCR = false; continue; }   // CR LF counts once
+      lastCR = (c == '\r');
+      if (c == '\r' || c == '\n') {
+        admWrite(ch, "\n");
+        line[len] = 0;
+        char* p = line; while (*p == ' ') p++;
+        if (!strcmp(p, "exit") || !strcmp(p, "quit") || !strcmp(p, "logout")) return;
+        if (*p) admRun(ch, p);
+        len = 0;
+        admWrite(ch, "esp3270> ");
+      } else if (c == 0x03) { len = 0; admWrite(ch, "^C\nesp3270> "); }
+      else if (c == 0x04) { if (!len) return; }
+      else if (c == 0x7F || c == 0x08) { if (len) { len--; admWrite(ch, "\b \b"); } }
+      else if (c >= 0x20 && c < 0x7F && len < (int)sizeof line - 1) {
+        line[len++] = c;
+        char e[2] = {(char)c, 0}; admWrite(ch, e);
+      }
+    }
+  }
+}
+
+static void admTask(void*) {
+  int fd = admFd;
+  bool fdOwned = true;                      // until libssh takes the socket over
+  ssh_bind b = ssh_bind_new();
+  ssh_session s = ssh_new();
+  ssh_channel ch = nullptr;
+  ssh_key hk = nullptr;
+  char cmd[150];
+  int fl = fcntl(fd, F_GETFL, 0); fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);   // libssh wants a blocking socket
+  if (!b || !s || !(hk = admHostKey())) goto end;
+  if (ssh_bind_options_set(b, SSH_BIND_OPTIONS_IMPORT_KEY, hk) != SSH_OK) { ssh_key_free(hk); goto end; }   // the bind now owns hk
+  if (ssh_bind_accept_fd(b, s, fd) != SSH_OK) goto end;
+  fdOwned = false;
+  { long timeout = 120; ssh_options_set(s, SSH_OPTIONS_TIMEOUT, &timeout); }   // no hanging logins
+  if (ssh_handle_key_exchange(s) != SSH_OK) goto end;
+  if (!admAuth(s)) goto end;
+  Serial.println("ssh admin: logged in");
+  ch = admOpen(s, cmd, sizeof cmd);
+  if (!ch) goto end;
+  if (cmd[0]) { admRun(ch, cmd); ssh_channel_send_eof(ch); }   // ssh admin@board <command>
+  else admShell(ch);
+  ssh_channel_close(ch);
+end:
+  if (ch) ssh_channel_free(ch);
+  if (s) { ssh_disconnect(s); ssh_free(s); }
+  if (b) ssh_bind_free(b);
+  if (fdOwned) close(fd);
+  Serial.printf("ssh admin: session ended, stack headroom %u bytes\n", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  admAlive = false;
+  vTaskDelete(nullptr);
+}
+
+// Main loop: keep the listening socket open while there is an admin password
+// and WiFi, and start a task for each login (one at a time).
+static void admService() {
+  admPoll();
+  bool want = admHash[0] && WiFi.status() == WL_CONNECTED;
+  if (!want) {
+    if (admListenFd >= 0) { close(admListenFd); admListenFd = -1; }
+    return;
+  }
+  if (admListenFd < 0) {
+    static uint32_t lastTry = 0;
+    if (lastTry && millis() - lastTry < 5000) return;
+    lastTry = millis();
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons(22); a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr*)&a, sizeof a) < 0 || listen(fd, 1) < 0) { close(fd); return; }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    admListenFd = fd;
+    Serial.println("ssh admin: listening on port 22");
+  }
+  int c = accept(admListenFd, nullptr, nullptr);
+  if (c < 0) return;
+  if (!admOut) {
+    admOutCap = 4096;
+    admOut = (char*)heap_caps_malloc(admOutCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!admOut) { admOutCap = 2048; admOut = (char*)malloc(admOutCap); }
+  }
+  if (!admDone) admDone = xSemaphoreCreateBinary();
+  if (admAlive || !admOut || !admDone || !sshInit()) { close(c); return; }
+  admFd = c; admAlive = true;
+  if (xTaskCreatePinnedToCore(admTask, "sshd", SSH_STACK, nullptr, 1, nullptr, 0) != pdPASS &&
+      xTaskCreatePinnedToCore(admTask, "sshd", SSH_STACK_MIN, nullptr, 1, nullptr, 0) != pdPASS) {
+    admAlive = false; close(c);
+    Serial.println("ssh admin: not enough memory for a session");
+  }
+}
+
 void loop() {
   alarmService();
+  admService();                        // SSH admin server (port 22)
   pingService();
   vtPump();                             // the telnet session is read whichever screen is shown
   VirtualKeyItem item;

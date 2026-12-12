@@ -1,9 +1,9 @@
 ESP3270
-USER GUIDE  •  Version 2.4 / Build 61  •  by Centar
+USER GUIDE  •  Version 2.6 / Build 62  •  by Centar
 A standalone Wi-Fi TN3270 terminal for Hercules, MVS-TK5 and other TN3270 hosts, using a VGA display and PS/2 keyboard.
 1. Hardware and installation
 TTGO VGA32 v1.2 or v1.4 (both tested), VGA monitor, PS/2 keyboard in port 0; optional speaker or headphones on the audio jack. PSRAM is not required.
-Open ESP3270.ino in Arduino IDE. Select ESP32 Dev Module, ESP32 core 2.0.x and FabGL 1.0.9. Disable PSRAM on boards without it. Keep FabGL’s default minimum free block of 40000; no library edits are required. Compile and upload. Serial diagnostics: 115200 baud.
+Open ESP3270.ino in Arduino IDE. Select ESP32 Dev Module, ESP32 core 2.0.x, FabGL 1.0.9 and the LibSSH-ESP32 library, with Partition Scheme "Huge APP (3MB No OTA)" (the SSH code needs the room). Disable PSRAM on boards without it. Keep FabGL’s default minimum free block of 40000; no library edits are required. Compile and upload. Serial diagnostics: 115200 baud.
 2. Connect to a host
 On first boot, scan for Wi-Fi or enter a hidden SSID manually. Enter the password (F2 toggles visibility). Open networks need no password. Use Forget to remove saved Wi-Fi credentials; credentials are stored in flash in plain text.
 Press Alt+F12 (or Ctrl+Alt+W) for the connection menu. Use Up/Down to select and Enter to connect. A adds, E edits, D/Delete removes (confirm with Y), W opens Wi-Fi settings. Save up to eight named hosts with hostname/IP and port. Forum3270 (www.moshix.tech:2300) is supplied as an editable entry.
@@ -29,6 +29,9 @@ End / Insert	Erase to end of field / toggle insert
 Backspace / Delete	Delete left / at cursor
 Arrow keys	Move cursor
 Alt+F12 / Ctrl+Alt+W	Open connection menu
+Alt+F6 / Alt+F8	SSH / telnet VT100 screen (once: back to 3270, twice quickly: close)
+Alt+F9 / F10 / F11	Ping / RPN calculator / session info
+SSH admin server	Set a password under "SSH admin server" in the menu, then: ssh admin@<board IP> (type help)
 6. Protocol and troubleshooting
 Advertises IBM-3278-2-E, -3-E or -4-E according to screen size. The 24-row extended identification resolves the tested MVS-TK5 login issue. Some Hercules consoles force 24 rows. Supports TN3270 Telnet binary/EOR, standard read/write commands, structured-field queries and extended colour/highlight attributes.
 TLS and TN3270E are not implemented in this build. APL/graphic escape, light pen, printing, partitions and graphics are unsupported. Use a trusted network. If a host fails, verify address, port and screen mode; inspect serial diagnostics.
