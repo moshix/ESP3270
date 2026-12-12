@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 2.3 (Build60)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 2.4 (Build61)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -155,6 +155,20 @@ public:
 // buffer is only VGA_VIEW_W x VGA_VIEW_H, so RAM use is the same as before; the rest of
 // the 480 lines is black. (Old mode, which 4:3 monitors may crop: VGA_640x400_70Hz.)
 #define VGA_MODE   VGA_640x480_60Hz
+// Display aspect (setup menu). The frame buffer is always 640x480; on a wide
+// monitor that stretches every picture to full width, a wider video signal
+// with the 640x480 image centred in it keeps the text in 4:3 proportions,
+// with black bands left and right.
+//   4:3   640x480@60  - fills the screen (standard)
+//   16:10 768x480@75  - CVT timing; image is 83% of the width (60 Hz would be
+//                       29.95 kHz, below many monitors' 30 kHz minimum)
+//   16:9  848x480@60  - VESA DMT mode; image is 75% of the width
+static const char* const ASPECT_MODE[3] = {
+  VGA_640x480_60Hz,
+  "\"768x480@75Hz\" 36.75 768 800 872 976 480 483 489 504 -HSync +VSync",
+  "\"848x480@60Hz\" 33.75 848 864 976 1088 480 486 494 517 +HSync +VSync",
+};
+static const char* const ASPECT_NAME[3] = {"4:3 (standard)", "16:10 (narrowed)", "16:9 (narrowed)"};
 #define VGA_VIEW_W 640
 #define VGA_VIEW_H 480   // requested frame buffer height (full screen); setup() reads back what FabGL really gave us
 #define VGA_Y0     vgaY0 // top margin (computed in setup so the screen is centred in the real viewport)
@@ -343,6 +357,7 @@ static bool     netProbed = false;
 static bool     menuMode = false, menuDirty = false;
 static void openMenu();
 static void menuKey(const VirtualKeyItem& k);
+static void revertAspect();
 
 // Translation tables
 static uint8_t E2A[256], A2E[256];
@@ -2556,6 +2571,51 @@ static void applyVtFont() {
   invalidateRows();
 }
 
+// Colour palette; setResolution() resets it, so this runs after every mode set.
+static void applyPalette() {
+  // FabGL VGA8 uses the 3-bit VGA index order B,G,R:
+  // 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 yellow, 7 white.
+  // Set the palette AFTER setResolution, which initializes the controller palette.
+  // Normal and bright variants share each entry because VGA8 has only eight colours.
+  display.setPaletteItem(0, RGB888(0,   0,   0));   // black
+  display.setPaletteItem(1, RGB888(0,   0,   255)); // blue
+  display.setPaletteItem(2, RGB888(0,   255, 0));   // green
+  display.setPaletteItem(3, RGB888(0,   255, 255)); // cyan
+  display.setPaletteItem(4, RGB888(255, 0,   0));   // red
+  display.setPaletteItem(5, RGB888(255, 0,   255)); // magenta
+  display.setPaletteItem(6, RGB888(255, 255, 0));   // yellow
+  display.setPaletteItem(7, RGB888(255, 255, 255)); // white
+  // Rebuild FabGL's RGB-to-palette lookup after changing the palette. Without
+  // this, colours such as yellow can still be assigned using the old defaults.
+  display.rebuildColorLookup();
+  // Now retint entries to the colours of an IBM 3483 colour terminal, whose pure
+  // blue in particular looks far too dark on a VGA monitor. The lookup is NOT
+  // rebuilt here on purpose: FabGL picks entries by HSV distance, and with these
+  // softer tints it could send e.g. Color::BrightBlue to the wrong entry. Keeping
+  // the lookup built from the pure colours above means every Color still lands on
+  // the same index; only the colour that index puts on the wire changes.
+  // The TTGO VGA32 DAC has 2 bits per channel (levels 0, 85, 170, 255), so each
+  // 3483 colour is rounded to the nearest of those levels:
+  //   3483 blue      126,105,255 -> 85,85,255   (lighter, slightly violet blue)
+  //   3483 green      40,192, 60 -> 0,170,85
+  //   3483 turquoise  55,227,255 -> 85,255,255
+  //   3483 red       219, 24, 24 -> 255,0,0     (unchanged)
+  //   3483 pink      231, 24,255 -> 255,0,255   (unchanged)
+  //   3483 yellow    255,210, 20 -> 255,255,0   (unchanged; nearest, 255,170,0, reads orange)
+  //   3483 white     255,231,255 -> 255,255,255 (unchanged)
+  display.setPaletteItem(1, RGB888(85,  85,  255)); // blue
+  display.setPaletteItem(2, RGB888(0,   170, 85));  // green
+  display.setPaletteItem(3, RGB888(85,  255, 255)); // turquoise
+}
+
+// Switch the video signal to another aspect, keeping the 640x480 image.
+static void setAspectMode(uint8_t a) {
+  display.setResolution(ASPECT_MODE[a], VGA_VIEW_W, VGA_VIEW_H);
+  applyPalette();
+  canvas.setBrushColor(Color::Black); canvas.clear();
+  Serial.printf("display: aspect %s\n", ASPECT_NAME[a]);
+}
+
 static void setScreenRows(int rows) {
   ROWS = rows; N = rows * COLS;
   clearBuffer(); cur = 0;
@@ -2573,6 +2633,12 @@ static uint16_t cfgKeyClickHz = 450;     // adjustable 100-2000 Hz; saved
 static uint8_t cfgKeyClickMs = 6;        // adjustable 2-20 ms; saved
 static uint8_t cfgKeyClickVolume = 100;  // 0-100 percent; saved
 static uint8_t cfgBellVolume = 100;      // 0-100 percent; saved
+static uint8_t cfgAspect = 0;            // display aspect, index into ASPECT_MODE; saved
+// A new aspect is tried first and kept only if confirmed with Y; otherwise it
+// reverts, so a monitor that can't show the mode never leaves a dark screen.
+static bool     aspectPending = false;
+static uint8_t  aspectPrev = 0;
+static uint32_t aspectDeadline = 0;
 static uint32_t flashUntil = 0;
 static volatile bool chimeActive = false;
 static bool flashOn = false;
@@ -3407,6 +3473,7 @@ static void loadConfig() {
   lastConn = prefs.getChar("last", -1);
   { int r = prefs.getUChar("rows", 32); cfgRows = (r == 24 || r == 32 || r == 43) ? r : 32; }   // default: 32 rows (IBM-3278-3-E)
   cfgFont = prefs.getUChar("termfont", 1); if (cfgFont > 2) cfgFont = 1;
+  cfgAspect = prefs.getUChar("aspect", 0); if (cfgAspect > 2) cfgAspect = 0;
   cfgAlarm = (prefs.getUChar("alarm", 0) == 1) ? 1 : 0;
   cfgKeyClick = prefs.getBool("keyclick", true);  // older configurations default to ON
   { uint16_t hz = prefs.getUShort("kcfreq", 450); cfgKeyClickHz = (hz >= 100 && hz <= 2000) ? hz : 450; }
@@ -3513,8 +3580,8 @@ static void mline(int row, const char* s, Color fg = Color::White, Color bg = Co
 
 // ---- WiFi scan (non-blocking) ----
 // Fixed entries after the saved connections in the connection menu:
-// 0 add, 1 delete, 2 WiFi, 3-8 settings, 9 keyboard map (+10 resume, 11 disconnect).
-constexpr int MENU_FIXED = 10;
+// 0 add, 1 delete, 2 WiFi, 3-9 settings, 10 keyboard map (+11 resume, 12 disconnect).
+constexpr int MENU_FIXED = 11;
 
 // Thin horizontal separator at the top edge of menu text row 'row'. Rows are
 // taller than the font, so the top pixel line is spacing and the line never
@@ -3844,8 +3911,9 @@ static void itemLabel(int i, char* out, size_t n) {
     case 6:  snprintf(out, n, "[ Key click: %s - Volume: %u%% - Enter/Left/Right ]", cfgKeyClick ? "on" : "off", (unsigned)cfgKeyClickVolume); break;
     case 7:  snprintf(out, n, "[ Click frequency: %u Hz - Enter/Left/Right ]", (unsigned)cfgKeyClickHz); break;
     case 8:  snprintf(out, n, "[ Click duration: %u ms - Enter/Left/Right ]", (unsigned)cfgKeyClickMs); break;
-    case 9:  snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
-    case 10: snprintf(out, n, "[ Resume session ]"); break;
+    case 9:  snprintf(out, n, "[ Display aspect: %s - Enter/Left/Right ]", ASPECT_NAME[cfgAspect]); break;
+    case 10: snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
+    case 11: snprintf(out, n, "[ Resume session ]"); break;
     default: snprintf(out, n, "[ Disconnect session ]"); break;
   }
 }
@@ -3900,7 +3968,7 @@ static void drawMenu() {
       msep(top);
       if (connCount > 0) msep(top + connCount);
       msep(top + connCount + 3);
-      msep(top + connCount + 9);
+      msep(top + connCount + 10);
       if (help) msep(MROW_HELP);
       break;
     }
@@ -3989,7 +4057,7 @@ static void drawMenu() {
   }
   if (mmsg[0]) mline(MROW_MSG, mmsg, Color::BrightWhite);
   msep(MROW_VER);                                 // version line
-  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version 2.3"); // centred credit and version
+  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version 2.4"); // centred credit and version
   mline(MROW_VER, b, Color::Cyan);
 }
 
@@ -4041,6 +4109,17 @@ static void menuKey(const VirtualKeyItem& k) {
   bool enter = (k.vk == VK_RETURN || k.vk == VK_KP_ENTER);
   bool hot = (KALT(k) && k.vk == VK_F12);
 
+  if (aspectPending && mstate == M_CONN) {
+    bool another = (csel == connCount + 9) && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter);
+    if (k.ASCII == 'y' || k.ASCII == 'Y') {
+      aspectPending = false;
+      prefs.putUChar("aspect", cfgAspect);
+      snprintf(mmsg, sizeof mmsg, "Display aspect saved: %s", ASPECT_NAME[cfgAspect]);
+      return;
+    }
+    if (!another) { revertAspect(); return; }
+  }
+
   switch (mstate) {
     case M_CONN: {
       if (delMode) {
@@ -4078,6 +4157,15 @@ static void menuKey(const VirtualKeyItem& k) {
         prefs.putUChar("kcdur", cfgKeyClickMs);
         previewKeyClick();
         snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
+      }
+      else if (csel == connCount + 9 && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter)) {
+        // try the next/previous aspect; it is saved only when confirmed with Y
+        uint8_t was = cfgAspect;
+        cfgAspect = (cfgAspect + (k.vk == VK_LEFT ? 2 : 1)) % 3;
+        if (!aspectPending) aspectPrev = was;
+        setAspectMode(cfgAspect);
+        aspectPending = true; aspectDeadline = millis() + 12000;
+        snprintf(mmsg, sizeof mmsg, "%s - keep it? Press Y within 12 s", ASPECT_NAME[cfgAspect]);
       }
       else if (csel == connCount + 4 && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter)) {
         cfgFont = (cfgFont + (k.vk == VK_LEFT ? 2 : 1)) % 3;
@@ -4127,9 +4215,9 @@ static void menuKey(const VirtualKeyItem& k) {
             prefs.putUChar("kcdur", cfgKeyClickMs);
             snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
             break;
-          case 9: mstate = M_KEYS; break;
-          case 10: closeMenu(); return;
-          case 11: disconnectSession(); break;
+          case 10: mstate = M_KEYS; break;
+          case 11: closeMenu(); return;
+          case 12: disconnectSession(); break;
         }
       }
       break;
@@ -4215,8 +4303,23 @@ static void menuKey(const VirtualKeyItem& k) {
   }
 }
 
+// Unconfirmed aspect change: go back to the previous mode.
+static void revertAspect() {
+  aspectPending = false;
+  cfgAspect = aspectPrev;
+  setAspectMode(cfgAspect);
+  snprintf(mmsg, sizeof mmsg, "Display aspect not confirmed - back to %s", ASPECT_NAME[cfgAspect]);
+  menuDirty = true;
+}
+
 static void menuTick() {
   static uint32_t lastSig = 0;
+  if (aspectPending && (int32_t)(millis() - aspectDeadline) >= 0) revertAspect();
+  if (aspectPending && millis() - lastMenuDraw > 1000) {   // count down in the message line
+    snprintf(mmsg, sizeof mmsg, "%s - keep it? Press Y within %lu s", ASPECT_NAME[cfgAspect],
+             (unsigned long)((aspectDeadline - millis() + 999) / 1000));
+    menuDirty = true;
+  }
   if (mstate == M_CONN || mstate == M_WIFI) {         // redraw when WiFi/session state changes
     uint32_t sig = (uint32_t)WiFi.status() | (sessionUp ? 0x100 : 0);
     if (sig != lastSig) { lastSig = sig; menuDirty = true; }
@@ -4354,7 +4457,7 @@ static void hostService() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 2.3 build 60 ===");
+  Serial.println("\n=== hercules_tn3270 version 2.4 build 61 ===");
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
   prefs.begin("tn3270", false);
@@ -4374,40 +4477,8 @@ void setup() {
   fabgl::BitmappedDisplayController::queueSize = 128;
   Serial.printf("FabGL drawing queue: %d entries\n", fabgl::BitmappedDisplayController::queueSize);
   display.begin();
-  display.setResolution(VGA_MODE, VGA_VIEW_W, VGA_VIEW_H);
-  // FabGL VGA8 uses the 3-bit VGA index order B,G,R:
-  // 0 black, 1 blue, 2 green, 3 cyan, 4 red, 5 magenta, 6 yellow, 7 white.
-  // Set the palette AFTER setResolution, which initializes the controller palette.
-  // Normal and bright variants share each entry because VGA8 has only eight colours.
-  display.setPaletteItem(0, RGB888(0,   0,   0));   // black
-  display.setPaletteItem(1, RGB888(0,   0,   255)); // blue
-  display.setPaletteItem(2, RGB888(0,   255, 0));   // green
-  display.setPaletteItem(3, RGB888(0,   255, 255)); // cyan
-  display.setPaletteItem(4, RGB888(255, 0,   0));   // red
-  display.setPaletteItem(5, RGB888(255, 0,   255)); // magenta
-  display.setPaletteItem(6, RGB888(255, 255, 0));   // yellow
-  display.setPaletteItem(7, RGB888(255, 255, 255)); // white
-  // Rebuild FabGL's RGB-to-palette lookup after changing the palette. Without
-  // this, colours such as yellow can still be assigned using the old defaults.
-  display.rebuildColorLookup();
-  // Now retint entries to the colours of an IBM 3483 colour terminal, whose pure
-  // blue in particular looks far too dark on a VGA monitor. The lookup is NOT
-  // rebuilt here on purpose: FabGL picks entries by HSV distance, and with these
-  // softer tints it could send e.g. Color::BrightBlue to the wrong entry. Keeping
-  // the lookup built from the pure colours above means every Color still lands on
-  // the same index; only the colour that index puts on the wire changes.
-  // The TTGO VGA32 DAC has 2 bits per channel (levels 0, 85, 170, 255), so each
-  // 3483 colour is rounded to the nearest of those levels:
-  //   3483 blue      126,105,255 -> 85,85,255   (lighter, slightly violet blue)
-  //   3483 green      40,192, 60 -> 0,170,85
-  //   3483 turquoise  55,227,255 -> 85,255,255
-  //   3483 red       219, 24, 24 -> 255,0,0     (unchanged)
-  //   3483 pink      231, 24,255 -> 255,0,255   (unchanged)
-  //   3483 yellow    255,210, 20 -> 255,255,0   (unchanged; nearest, 255,170,0, reads orange)
-  //   3483 white     255,231,255 -> 255,255,255 (unchanged)
-  display.setPaletteItem(1, RGB888(85,  85,  255)); // blue
-  display.setPaletteItem(2, RGB888(0,   170, 85));  // green
-  display.setPaletteItem(3, RGB888(85,  255, 255)); // turquoise
+  display.setResolution(ASPECT_MODE[cfgAspect], VGA_VIEW_W, VGA_VIEW_H);
+  applyPalette();
   canvas.setBrushColor(Color::Black);
   canvas.clear();
   {
