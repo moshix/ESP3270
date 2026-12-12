@@ -2625,6 +2625,11 @@ static void applyPalette() {
 static void setAspectMode(uint8_t a) {
   display.setResolution(ASPECT_MODE[a], VGA_VIEW_W, VGA_VIEW_H);
   applyPalette();
+  // setResolution() resets the canvas drawing state: restore the text
+  // background fill (needed for reverse video and the green menu bar) and
+  // the font of whatever screen is showing.
+  canvas.setGlyphOptions(GlyphOptions().FillBackground(true));
+  if (menuMode) applyFont(true); else if (vtMode) applyVtFont(); else applyFont(false);
   canvas.setBrushColor(Color::Black); canvas.clear();
   Serial.printf("display: aspect %s\n", ASPECT_NAME[a]);
 }
@@ -3593,7 +3598,10 @@ static void mline(int row, const char* s, Color fg = Color::White, Color bg = Co
   canvas.setPenColor(fg);
   canvas.setBrushColor(bg);
   int y = VGA_Y0 + row * CELL_H;
-  if (CELL_H > curFontH) canvas.fillRectangle(0, y, COLS * CELL_W - 1, y + CELL_H - 1);
+  // Always paint the whole row in the background colour first: drawText does
+  // not fill behind the glyphs, so without this a selected (reverse-video
+  // green) line would show no bar when the font is as tall as the row.
+  canvas.fillRectangle(0, y, COLS * CELL_W - 1, y + CELL_H - 1);
   canvas.drawText(0, y + glyphOff, b);
 }
 
