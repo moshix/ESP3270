@@ -347,6 +347,7 @@ enum { OV_NONE, OV_INFO, OV_CALC, OV_PING };
 // Alt+F8: full-screen VT100 telnet session beside the 3270 session.
 static bool vtMode = false;          // the VT100 screen is shown
 static void enterVt();
+static void leaveVt();
 static void vtService();
 static void vtKey(const VirtualKeyItem& k);
 static uint8_t overlay = OV_NONE;
@@ -4894,6 +4895,13 @@ static uint8_t vtTn = VT_TN_DATA, vtTnCmd = 0;
 static uint8_t vtSb[32]; static int vtSbLen = 0;
 static bool    vtCursorOn = true;
 
+// Alt+F8 once switches back to the 3270 screen; Alt+F8 twice within
+// VT_DOUBLE_MS closes the telnet session. Esc is never used for this:
+// many host programs need it. The switch therefore waits until the
+// double-press window has passed (see vtService).
+constexpr uint32_t VT_DOUBLE_MS = 500;
+static uint32_t vtAltF8At = 0;          // time of a pending single Alt+F8 (0 = none)
+
 static uint8_t vtCurAttr() {
   uint8_t fg = vtFg, bg = vtBg;
   if (vtRev) { uint8_t t = fg; fg = bg; bg = t; }
@@ -5225,8 +5233,8 @@ static void vtDrawForm() {
 static void vtDrawStatus() {
   vtDirty[VT_ROWS] = false;
   char b[80];
-  // 75 characters: with mline's leading space the line ends before column 79
-  snprintf(b, sizeof b, "VT100 %-26.26s %-17.17s Alt+F8 3270  Alt+Q close",
+  // 77 characters: with mline's leading space the line ends at column 78
+  snprintf(b, sizeof b, "VT100 %-22.22s %-17.17s Alt+F8: 3270  Alt+F8 x2: close",
            vtStage == 2 ? vtHost : "", vtUp ? "CONNECTED" : (vtStage == 2 ? "CLOSED" : ""));
   mline(VT_ROWS, b, Color::BrightWhite, Color::Blue);
   if (vtMsg[0] && !vtUp) mline(VT_ROWS - 1, vtMsg, Color::BrightRed);
@@ -5251,6 +5259,8 @@ static void vtDrawRow(int r) {
 }
 
 static void vtService() {
+  // a single Alt+F8 whose double-press window has passed: switch to the 3270 screen
+  if (vtAltF8At && millis() - vtAltF8At >= VT_DOUBLE_MS) { vtAltF8At = 0; leaveVt(); return; }
   if (vtStage < 2) { if (vtFormDirty) vtDrawForm(); return; }
   static uint32_t lastBlink = 0;
   static int lastCurY = 0;
@@ -5276,8 +5286,21 @@ static void leaveVt() {
   invalidateRows(); markAll(); cursorOn = true;   // repaint the 3270 screen
 }
 
+static void vtCloseSession() {
+  vtClient.stop(); vtUp = false;
+  snprintf(vtMsg, sizeof vtMsg, "Closed.  Enter: reconnect   N: new host   Alt+F8: 3270");
+  vtDirty[VT_ROWS] = true; vtDirty[vtY] = true;
+}
+
 static void vtKey(const VirtualKeyItem& k) {
-  if (KALT(k) && k.vk == VK_F8) { leaveVt(); return; }
+  if (KALT(k) && k.vk == VK_F8) {
+    if (vtUp && vtAltF8At && millis() - vtAltF8At < VT_DOUBLE_MS) {   // second press: disconnect
+      vtAltF8At = 0;
+      vtCloseSession();
+    } else if (vtUp) vtAltF8At = millis();   // first press: switch after the window unless a second follows
+    else leaveVt();                          // no session: nothing to disconnect, switch at once
+    return;
+  }
   if (vtStage < 2) {                     // host / port form
     char* f = vtStage == 0 ? vtHost : vtPort;
     int cap = vtStage == 0 ? 63 : 5;
@@ -5296,13 +5319,7 @@ static void vtKey(const VirtualKeyItem& k) {
   }
   if (!vtUp) {                           // session closed: reconnect or new host
     if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) vtConnect();
-    else if (k.ASCII == 'n' || k.ASCII == 'N' || k.vk == VK_ESCAPE) { vtStage = 0; vtFormDirty = true; canvas.clear(); }
-    return;
-  }
-  if (KALT(k) && (k.vk == VK_q || k.vk == VK_Q)) {   // close the telnet session
-    vtClient.stop(); vtUp = false;
-    snprintf(vtMsg, sizeof vtMsg, "Closed.  Enter: reconnect   N: new host   Alt+F8: 3270");
-    vtDirty[VT_ROWS] = true; vtDirty[vtY] = true;
+    else if (k.ASCII == 'n' || k.ASCII == 'N') { vtStage = 0; vtFormDirty = true; canvas.clear(); }
     return;
   }
   const char* seq = nullptr;
