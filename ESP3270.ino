@@ -422,6 +422,11 @@ static int curFontH = 14;      // glyph height of the font in use
 static int glyphOff = 0;       // vertical offset of the glyph inside its row (CELL_H)
 static const FontInfo* termFont = &fabgl::FONT_8x14; static int termFontH = 14, termPitch = 15;
 static const FontInfo* menuFont = &fabgl::FONT_8x14; static int menuFontH = 14, menuPitch = 15;
+// The setup menu uses 33 text lines (a smaller font) so more saved hosts fit.
+// Pop-up windows and the VT100 screen keep the larger 25-line font.
+constexpr int MENU_LINES = 33;
+constexpr int MROW_HELP = MENU_LINES - 3, MROW_MSG = MENU_LINES - 2, MROW_VER = MENU_LINES - 1;
+static const FontInfo* popFont = &fabgl::FONT_8x16; static int popFontH = 16, popPitch = 18;
 
 // Row pitch = usable height / lines. Use the largest font that fits in that pitch; if the
 // pitch is a bit taller than the font, the spare lines become spacing between rows.
@@ -2517,7 +2522,8 @@ static const uint8_t* ibmFontData(int h) {
 }
 
 static void layoutFonts() {
-  pickFont(25, &menuFont, &menuFontH, &menuPitch);          // menus: 24 lines + 1
+  pickFont(MENU_LINES, &menuFont, &menuFontH, &menuPitch);  // setup menu: small font, more lines
+  pickFont(25, &popFont, &popFontH, &popPitch);             // pop-ups and VT100: 24 lines + 1
   pickFont(ROWS + 1, &termFont, &termFontH, &termPitch);    // terminal: screen rows + status line
   if (cfgFont) {
     ibmTermFont = *termFont;
@@ -2532,10 +2538,21 @@ static void applyFont(bool menu) {
   CELL_H = menu ? menuPitch : termPitch;
   curFontH = menu ? menuFontH : termFontH;
   glyphOff = (CELL_H - curFontH) / 2;
-  int lines = menu ? 25 : ROWS + 1;
+  int lines = menu ? MENU_LINES : ROWS + 1;
   vgaY0 = (usableH - lines * CELL_H) / 2;
   if (vgaY0 < 0) vgaY0 = 0;
   canvas.selectFont(menu ? menuFont : termFont);
+  invalidateRows();
+}
+
+// Layout for the VT100 screen: 25 lines (24 + status) in the larger font.
+static void applyVtFont() {
+  CELL_H = popPitch;
+  curFontH = popFontH;
+  glyphOff = (CELL_H - curFontH) / 2;
+  vgaY0 = (usableH - 25 * CELL_H) / 2;
+  if (vgaY0 < 0) vgaY0 = 0;
+  canvas.selectFont(popFont);
   invalidateRows();
 }
 
@@ -3362,7 +3379,7 @@ static char curConnName[24] = "";
 // ---------------------------------------------------------------------------
 // Saved configuration: WiFi + list of host connections
 // ---------------------------------------------------------------------------
-constexpr int MAXCONN = 8;
+constexpr int MAXCONN = 16;
 struct SavedConn { char name[24]; char host[64]; uint16_t port; };
 static SavedConn saved[MAXCONN];
 static int connCount = 0;
@@ -3853,7 +3870,7 @@ static void drawMenu() {
           bool sel = (i == csel);
           mline(6 + i, b, sel ? selFg : Color::White, sel ? selBg : Color::Black);
         }
-        mline(22, "Up/Down: select   Enter: delete this one   Esc: cancel");
+        mline(MROW_HELP, "Up/Down: select   Enter: delete this one   Esc: cancel");
         break;
       }
       if (cfgSsid[0]) {
@@ -3862,11 +3879,11 @@ static void drawMenu() {
       } else snprintf(b, sizeof b, "WiFi    : not set up (choose WiFi settings)");
       mline(2, b, Color::BrightCyan);
       int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
-      // Up to 20 items fit in rows 4-22 only if the list starts one row higher:
-      // with a full list the "Session :" line is dropped (the Resume /
-      // Disconnect items already show there is a session), so the last item
-      // never lands on the message line (row 23).
-      int top = (total > 19) ? 3 : 4;
+      // The list runs from row 4 down to the line above the message line. If it
+      // does not fit, the "Session :" line is dropped (the Resume / Disconnect
+      // items already show there is a session) and the list starts at row 3.
+      int top = (4 + total <= MROW_MSG) ? 4 : 3;
+      bool help = (top + total <= MROW_HELP);   // help line only if it is free
       if (top == 4) {
         if (sessionUp) snprintf(b, sizeof b, "Session : %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
         else           snprintf(b, sizeof b, "Session : none");
@@ -3878,13 +3895,13 @@ static void drawMenu() {
         Color fg = Color::White;
         mline(top + i, b, sel ? selFg : fg, sel ? selBg : Color::Black);
       }
-      if (total < 19) mline(22, "Up/Down Enter Left/Right   A add  E edit  D delete  W WiFi  K keys  Esc");
+      if (help) mline(MROW_HELP, "Up/Down Enter Left/Right   A add  E edit  D delete  W WiFi  K keys  Esc");
       // Separators: status | connections | add/delete/WiFi | settings | keyboard & session
       msep(top);
       if (connCount > 0) msep(top + connCount);
       msep(top + connCount + 3);
       msep(top + connCount + 9);
-      if (total < 19) msep(22);
+      if (help) msep(MROW_HELP);
       break;
     }
     case M_WIFI: {
@@ -3900,8 +3917,8 @@ static void drawMenu() {
       const char* it[3] = {"Scan for WiFi networks", "Forget saved WiFi network", "Back to connections"};
       for (int i = 0; i < 3; i++)
         mline(6 + i, it[i], i == msel ? selFg : Color::White, i == msel ? selBg : Color::Black);
-      mline(22, "Up/Down: select   Enter: choose   Esc: back");
-      msep(5); msep(22);
+      mline(MROW_HELP, "Up/Down: select   Enter: choose   Esc: back");
+      msep(5); msep(MROW_HELP);
       break;
     }
     case M_SCAN: {
@@ -3917,8 +3934,8 @@ static void drawMenu() {
         snprintf(b, sizeof b, "No networks found (driver reported %d, free heap %uK). Router on 2.4 GHz?", scanRaw, (unsigned)(ESP.getFreeHeap() / 1024));
         mline(3, b, Color::BrightRed);
       }
-      mline(22, "Up/Down: select   Enter: choose   R: rescan   Esc: back");
-      msep(4); msep(22);
+      mline(MROW_HELP, "Up/Down: select   Enter: choose   R: rescan   Esc: back");
+      msep(4); msep(MROW_HELP);
       break;
     }
     case M_TEXT: {
@@ -3930,19 +3947,19 @@ static void drawMenu() {
       disp[n++] = '_'; disp[n] = 0;
       snprintf(b, sizeof b, "> %s", disp);
       mline(5, b, Color::BrightGreen);
-      mline(22, tpass ? "Enter: OK   Esc: back   F2: show/hide password" : "Enter: OK   Esc: cancel");
-      msep(5); msep(22);
+      mline(MROW_HELP, tpass ? "Enter: OK   Esc: back   F2: show/hide password" : "Enter: OK   Esc: cancel");
+      msep(5); msep(MROW_HELP);
       break;
     }
     case M_SCANNING:
       snprintf(b, sizeof b, "Scanning for networks ... %us", (unsigned)((millis() - scanStart) / 1000));
       mline(3, b, Color::BrightWhite);
-      mline(22, "Esc: cancel");
+      mline(MROW_HELP, "Esc: cancel");
       break;
     case M_CONNECTING:
       snprintf(b, sizeof b, "Connecting to %s ... %us", pendSsid, (unsigned)((millis() - connStart) / 1000));
       mline(3, b, Color::BrightWhite);
-      mline(22, "Esc: cancel");
+      mline(MROW_HELP, "Esc: cancel");
       break;
     case M_DELCONF:
       if (delIdx >= 0 && delIdx < connCount) {
@@ -3963,17 +3980,17 @@ static void drawMenu() {
         "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
         "Alt+F8 telnet  Alt+F9 ping  Alt+F10 calc  Alt+F11 info  Alt+F12 setup",
       };
-      for (int i = 0; i < 6 && r + i < 22; i++) mline(r + i, legend[i], Color::White);
+      for (int i = 0; i < 6 && r + i < MROW_HELP; i++) mline(r + i, legend[i], Color::White);
       if (r > 2) msep(r);
-      mline(22, "Cyan: 3270 AID key   Green: editing   Red: reset      any key: back");
-      msep(22);
+      mline(MROW_HELP, "Cyan: 3270 AID key   Green: editing   Red: reset      any key: back");
+      msep(MROW_HELP);
       break;
     }
   }
-  if (mmsg[0]) mline(23, mmsg, Color::BrightWhite);
-  msep(24);                                 // version line
+  if (mmsg[0]) mline(MROW_MSG, mmsg, Color::BrightWhite);
+  msep(MROW_VER);                                 // version line
   snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version 2.3"); // centred credit and version
-  mline(24, b, Color::Cyan);
+  mline(MROW_VER, b, Color::Cyan);
 }
 
 // ---- text entry finished ----
@@ -4463,7 +4480,7 @@ static uint32_t ovLastDraw = 0;
 
 // Draw a framed window: title bar in blue, body black. Returns the body's top y.
 static int ovFrame(int x, int y, int w, int h, const char* title) {
-  int fh = menuFontH;
+  int fh = popFontH;
   canvas.setBrushColor(Color::Black);
   canvas.fillRectangle(x, y, x + w - 1, y + h - 1);
   canvas.setBrushColor(Color::Blue);
@@ -4486,7 +4503,7 @@ static void fmtAge(char* out, size_t n, uint32_t ms) {
 }
 
 static void drawInfo() {
-  const int cols = 52, w = cols * CELL_W, fh = menuFontH, lh = fh + 2;
+  const int cols = 52, w = cols * CELL_W, fh = popFontH, lh = fh + 2;
   const int lines = 8, h = (lines + 2) * lh + 16;
   int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
   int ty = ovFrame(x, y, w, h, "Session information");
@@ -4586,7 +4603,7 @@ static void calcKey(char c) {
 }
 
 static void drawCalc() {
-  const int w = 40 * CELL_W, fh = menuFontH, lh = fh + 2;
+  const int w = 40 * CELL_W, fh = popFontH, lh = fh + 2;
   const int bw = (w - 16) / 5, bh = fh + 10;
   const int h = (fh + 8) + 4 * lh + 12 + 5 * (bh + 4) + lh + 12;
   int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
@@ -4731,7 +4748,7 @@ static void pingService() {
 
 static void drawPing() {
   pingNew = false;
-  const int w = (PING_W + 2) * CELL_W, fh = menuFontH, lh = fh + 2;
+  const int w = (PING_W + 2) * CELL_W, fh = popFontH, lh = fh + 2;
   const int h = (fh + 8) + (PING_LINES + 3) * lh + 16;
   int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
   int ty = ovFrame(x, y, w, h, "Ping");
@@ -5175,7 +5192,7 @@ static void vtService() {
 static void enterVt() {
   if (overlay != OV_NONE) closeOverlay();
   vtMode = true;
-  applyFont(true);                       // 25 text rows: 24 for the VT100 + a status line
+  applyVtFont();                         // 25 text rows: 24 for the VT100 + a status line
   canvas.setBrushColor(Color::Black); canvas.clear();
   for (int r = 0; r <= VT_ROWS; r++) vtDirty[r] = true;
   vtFormDirty = true;
@@ -5250,7 +5267,7 @@ static void vtKey(const VirtualKeyItem& k) {
 static void openOverlay(uint8_t which) {
   if (overlay == OV_PING && which != OV_PING) pingStop();
   overlay = which;
-  canvas.selectFont(menuFont);          // pop-ups use the larger menu font
+  canvas.selectFont(popFont);           // pop-ups use the larger font
   ovDirty = true;
   if (which == OV_CALC) rpnBtn = -1;
 }
