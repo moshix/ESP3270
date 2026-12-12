@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar  -  Version 2.0 (Build56)  -  ESP3270.ino
+ * ESP3270 by Centar  -  Version 2.1 (Build58)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -3895,7 +3895,7 @@ static void drawMenu() {
   }
   if (mmsg[0]) mline(23, mmsg, Color::BrightWhite);
   msep(24);                                 // version line
-  snprintf(b, sizeof b, "%*s", 56, "ESP3270 by Centar - Version 2.0"); // centred credit and version
+  snprintf(b, sizeof b, "%*s", 56, "ESP3270 by Centar - Version 2.1"); // centred credit and version
   mline(24, b, Color::Cyan);
 }
 
@@ -4252,7 +4252,7 @@ static void hostService() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 2.0 build 56 ===");
+  Serial.println("\n=== hercules_tn3270 version 2.1 build 58 ===");
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
   prefs.begin("tn3270", false);
