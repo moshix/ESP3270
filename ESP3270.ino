@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 2.2 (Build59)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 2.3 (Build60)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -113,6 +113,7 @@
 #include <esp_timer.h>
 #include "esp_heap_caps.h"  // DMA-capable/internal RAM diagnostics
 #include "fabgl.h"
+#include "ping/ping_sock.h"   // ESP-IDF ICMP ping (Alt+F9)
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -328,7 +329,12 @@ static uint32_t netTx = 0;          // bytes sent to the host this session
 static uint32_t netLastRxAt = 0;    // millis() of the last byte received (0 = none yet)
 static bool     netTxFailed = false; // a send was cut short: the session is broken
 // Pop-up windows over the 3270 screen: Alt+F11 session info, Alt+F10 calculator.
-enum { OV_NONE, OV_INFO, OV_CALC };
+enum { OV_NONE, OV_INFO, OV_CALC, OV_PING };
+// Alt+F8: full-screen VT100 telnet session beside the 3270 session.
+static bool vtMode = false;          // the VT100 screen is shown
+static void enterVt();
+static void vtService();
+static void vtKey(const VirtualKeyItem& k);
 static uint8_t overlay = OV_NONE;
 static void openOverlay(uint8_t which);
 static void closeOverlay();
@@ -3126,8 +3132,11 @@ static bool eraseEOF() {
 static void handleKey(const VirtualKeyItem& k) {
   if (!k.down) return;
   if (menuMode) { menuKey(k); return; }
+  if (vtMode) { vtKey(k); return; }      // the VT100 screen takes every key
   if ((KALT(k) && k.vk == VK_F12) || (k.CTRL && KALT(k) && k.vk == VK_W)) { openMenu(); return; }
   // Pop-ups work even while the keyboard is locked; while one is open it takes every key.
+  if (KALT(k) && k.vk == VK_F8) { enterVt(); return; }
+  if (KALT(k) && k.vk == VK_F9) { if (overlay == OV_PING) closeOverlay(); else openOverlay(OV_PING); return; }
   if (KALT(k) && k.vk == VK_F11) { if (overlay == OV_INFO) closeOverlay(); else openOverlay(OV_INFO); return; }
   if (KALT(k) && k.vk == VK_F10) { if (overlay == OV_CALC) closeOverlay(); else openOverlay(OV_CALC); return; }
   if (overlay != OV_NONE) { overlayKey(k); return; }
@@ -3743,6 +3752,7 @@ static void startConnect() {
 // ---- open / close ----
 static void openMenu() {
   overlay = OV_NONE;                    // a pop-up never survives into the menu
+  vtMode = false;                       // (a telnet session keeps running in the background)
   menuMode = true; menuDirty = true;
   applyFont(true);
   mstate = M_CONN;
@@ -3951,7 +3961,7 @@ static void drawMenu() {
         "Enter, keypad Enter, right Ctrl = ENTER      left Ctrl = RESET",
         "Tab / Shift+Tab = next / previous field      Home = first input field",
         "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
-        "Alt+F12 or Ctrl+Alt+W = this setup menu",
+        "Alt+F8 telnet  Alt+F9 ping  Alt+F10 calc  Alt+F11 info  Alt+F12 setup",
       };
       for (int i = 0; i < 6 && r + i < 22; i++) mline(r + i, legend[i], Color::White);
       if (r > 2) msep(r);
@@ -3962,7 +3972,7 @@ static void drawMenu() {
   }
   if (mmsg[0]) mline(23, mmsg, Color::BrightWhite);
   msep(24);                                 // version line
-  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version 2.2"); // centred credit and version
+  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version 2.3"); // centred credit and version
   mline(24, b, Color::Cyan);
 }
 
@@ -4249,6 +4259,19 @@ static void wifiService() {
   }
 }
 
+// Read and process everything the 3270 host has sent. Also used while the
+// VT100 screen is shown, so the 3270 session stays alive in the background.
+static void hostRead() {
+  uint8_t buf[512];
+  int avail;
+  while ((avail = client.available()) > 0) {
+    int n = client.read(buf, avail > (int)sizeof buf ? sizeof buf : avail);
+    if (n <= 0) break;
+    netRx += n; netLastRxAt = millis();
+    for (int i = 0; i < n; i++) telnetByte(buf[i]);
+  }
+}
+
 static void hostService() {
   if (!sessionWanted) { openMenu(); return; }
 
@@ -4300,14 +4323,7 @@ static void hostService() {
     return;
   }
 
-  uint8_t buf[512];
-  int avail;
-  while ((avail = client.available()) > 0) {
-    int n = client.read(buf, avail > (int)sizeof buf ? sizeof buf : avail);
-    if (n <= 0) break;
-    netRx += n; netLastRxAt = millis();
-    for (int i = 0; i < n; i++) telnetByte(buf[i]);
-  }
+  hostRead();
   // Some servers wait for the client to speak first: if the host is silent, offer TERMINAL-TYPE.
   if (!netProbed && netRx == 0 && millis() - netConnAt > 2000) {
     netProbed = true;
@@ -4321,7 +4337,7 @@ static void hostService() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 2.2 build 59 ===");
+  Serial.println("\n=== hercules_tn3270 version 2.3 build 60 ===");
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
   prefs.begin("tn3270", false);
@@ -4610,22 +4626,648 @@ static void drawCalc() {
   canvas.drawText(x + 8, by + 5 * (bh + 4) + 2, "C N S Q I D = keys above    Esc: close");
 }
 
+// ---- ping (Alt+F9) ----
+// ESP-IDF runs each ping session in its own task and reports through
+// callbacks; they append lines to a small buffer guarded by a spinlock, and
+// the main loop draws it.
+static esp_ping_handle_t pingHdl = nullptr;
+static portMUX_TYPE pingMux = portMUX_INITIALIZER_UNLOCKED;
+constexpr int PING_LINES = 12, PING_W = 58;          // output lines, characters per line
+static char pingOut[PING_LINES][PING_W + 1];
+static int  pingOutN = 0;
+static volatile bool pingNew = false;               // output changed since last drawn
+static volatile bool pingEnded = false;             // session finished (after stop or error)
+static bool pingRunning = false;
+static uint8_t pingStage = 0;                        // 0 typing the target, 1 running, 2 finished
+static char pingHost[64] = "";
+static int  pingHostLen = 0;
+static char pingIp[16] = "";
+
+static void pingAddLine(const char* t) {
+  portENTER_CRITICAL(&pingMux);
+  if (pingOutN == PING_LINES) {                      // scroll: drop the oldest line
+    memmove(pingOut[0], pingOut[1], sizeof pingOut[0] * (PING_LINES - 1));
+    pingOutN--;
+  }
+  strlcpy(pingOut[pingOutN++], t, sizeof pingOut[0]);
+  portEXIT_CRITICAL(&pingMux);
+  pingNew = true;
+}
+
+static void pingOnSuccess(esp_ping_handle_t h, void*) {
+  uint16_t seq = 0; uint8_t ttl = 0; uint32_t ms = 0, size = 0;
+  esp_ping_get_profile(h, ESP_PING_PROF_SEQNO, &seq, sizeof seq);
+  esp_ping_get_profile(h, ESP_PING_PROF_TTL, &ttl, sizeof ttl);
+  esp_ping_get_profile(h, ESP_PING_PROF_TIMEGAP, &ms, sizeof ms);
+  esp_ping_get_profile(h, ESP_PING_PROF_SIZE, &size, sizeof size);
+  char b[PING_W + 1];
+  snprintf(b, sizeof b, "%lu bytes from %s: seq=%u ttl=%u time=%lu ms",
+           (unsigned long)size, pingIp, (unsigned)seq, (unsigned)ttl, (unsigned long)ms);
+  pingAddLine(b);
+}
+
+static void pingOnTimeout(esp_ping_handle_t h, void*) {
+  uint16_t seq = 0;
+  esp_ping_get_profile(h, ESP_PING_PROF_SEQNO, &seq, sizeof seq);
+  char b[PING_W + 1];
+  snprintf(b, sizeof b, "Request timed out (seq=%u)", (unsigned)seq);
+  pingAddLine(b);
+}
+
+static void pingOnEnd(esp_ping_handle_t h, void*) {
+  uint32_t sent = 0, recv = 0, dur = 0;
+  esp_ping_get_profile(h, ESP_PING_PROF_REQUEST, &sent, sizeof sent);
+  esp_ping_get_profile(h, ESP_PING_PROF_REPLY, &recv, sizeof recv);
+  esp_ping_get_profile(h, ESP_PING_PROF_DURATION, &dur, sizeof dur);
+  char b[PING_W + 1];
+  unsigned loss = sent ? (unsigned)((sent - recv) * 100 / sent) : 0;
+  snprintf(b, sizeof b, "--- %lu sent, %lu received, %u%% loss, %lu ms ---",
+           (unsigned long)sent, (unsigned long)recv, loss, (unsigned long)dur);
+  pingAddLine(b);
+  pingEnded = true;
+}
+
+static void pingStart() {
+  if (pingHdl) return;                               // the previous session is still being torn down
+  pingOutN = 0; pingNew = true; pingEnded = false;
+  IPAddress ip;
+  char b[PING_W + 1];
+  if (WiFi.status() != WL_CONNECTED) { pingAddLine("WiFi is not connected"); pingStage = 2; return; }
+  if (!WiFi.hostByName(pingHost, ip)) {
+    snprintf(b, sizeof b, "Cannot resolve %.40s", pingHost);
+    pingAddLine(b); pingStage = 2; return;
+  }
+  strlcpy(pingIp, ip.toString().c_str(), sizeof pingIp);
+  esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+  cfg.count = ESP_PING_COUNT_INFINITE;               // until Ctrl+C
+  ipaddr_aton(pingIp, &cfg.target_addr);
+  esp_ping_callbacks_t cbs = {};
+  cbs.on_ping_success = pingOnSuccess;
+  cbs.on_ping_timeout = pingOnTimeout;
+  cbs.on_ping_end = pingOnEnd;
+  if (esp_ping_new_session(&cfg, &cbs, &pingHdl) != ESP_OK) {
+    pingHdl = nullptr; pingAddLine("Could not start ping"); pingStage = 2; return;
+  }
+  snprintf(b, sizeof b, "PING %.30s (%s): %lu data bytes", pingHost, pingIp, (unsigned long)cfg.data_size);
+  pingAddLine(b);
+  esp_ping_start(pingHdl);
+  pingRunning = true; pingStage = 1;
+}
+
+// Ctrl+C: stop; the ping task then reports its summary through pingOnEnd.
+static void pingStop() {
+  if (pingHdl && pingRunning) { esp_ping_stop(pingHdl); pingRunning = false; }
+}
+
+// Called every loop: delete a finished session from the main task.
+static void pingService() {
+  if (pingHdl && pingEnded) {
+    esp_ping_delete_session(pingHdl);
+    pingHdl = nullptr; pingRunning = false;
+    if (pingStage == 1) pingStage = 2;
+    pingNew = true;
+  }
+}
+
+static void drawPing() {
+  pingNew = false;
+  const int w = (PING_W + 2) * CELL_W, fh = menuFontH, lh = fh + 2;
+  const int h = (fh + 8) + (PING_LINES + 3) * lh + 16;
+  int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
+  int ty = ovFrame(x, y, w, h, "Ping");
+  char b[PING_W + 1];
+  canvas.setPenColor(Color::BrightCyan);
+  if (pingStage == 0) snprintf(b, sizeof b, "Host or IPv4 address: %.33s_", pingHost);
+  else                snprintf(b, sizeof b, "Host or IPv4 address: %.34s", pingHost);
+  canvas.drawText(x + 8, ty, b);
+  canvas.setPenColor(Color::Blue);
+  canvas.drawLine(x + 6, ty + lh + 2, x + w - 7, ty + lh + 2);
+  char copy[PING_LINES][PING_W + 1]; int n;
+  portENTER_CRITICAL(&pingMux);
+  n = pingOutN; memcpy(copy, pingOut, sizeof copy);
+  portEXIT_CRITICAL(&pingMux);
+  canvas.setPenColor(Color::White);
+  for (int i = 0; i < n; i++) canvas.drawText(x + 8, ty + (i + 1) * lh + 6, copy[i]);
+  canvas.setPenColor(Color::BrightGreen);
+  const char* help = pingStage == 0 ? "Enter: start ping   Esc: close" :
+                     pingStage == 1 ? "Ctrl+C: stop   Esc: stop and close" :
+                                      "Enter: new ping   Esc: close";
+  canvas.drawText(x + 8, ty + (PING_LINES + 1) * lh + 10, help);
+}
+
+static void pingKey(const VirtualKeyItem& k) {
+  bool ctrlC = (k.CTRL && (k.vk == VK_c || k.vk == VK_C)) || k.ASCII == 3;
+  if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
+  if (pingStage == 1) { if (ctrlC) { pingStop(); ovDirty = true; } return; }
+  if (pingStage == 2) { if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) { pingStage = 0; ovDirty = true; } return; }
+  // typing the target
+  if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) { if (pingHostLen) pingStart(); }
+  else if (k.vk == VK_BACKSPACE) { if (pingHostLen) pingHost[--pingHostLen] = 0; }
+  else if (!k.CTRL && k.ASCII > 0x20 && k.ASCII < 0x7F && pingHostLen < 63) {
+    pingHost[pingHostLen++] = k.ASCII; pingHost[pingHostLen] = 0;
+  }
+  ovDirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// VT100 telnet (Alt+F8): a full-screen 80x24 terminal on its own TCP
+// connection. The 3270 session keeps running; Alt+F8 switches between the two
+// screens and each keeps its connection and contents.
+// ---------------------------------------------------------------------------
+constexpr int VT_ROWS = 24, VT_COLS = 80;
+static WiFiClient vtClient;
+static uint8_t vtStage = 0;            // 0 typing host, 1 typing port, 2 session (open or closed)
+static bool    vtUp = false;           // TCP connection open
+static char    vtHost[64] = "", vtPort[6] = "23";
+static char    vtMsg[64] = "";
+static bool    vtFormDirty = true;     // redraw the host/port form
+// Screen: character and packed attribute per cell.
+// attr bits 0-2 foreground, 3-5 background, 6 bold, 7 underline.
+static char    vtCh[VT_ROWS][VT_COLS];
+static uint8_t vtAt[VT_ROWS][VT_COLS];
+static bool    vtDirty[VT_ROWS + 1];   // [VT_ROWS] = status line
+static int     vtX = 0, vtY = 0;       // cursor
+static int     vtTop = 0, vtBot = VT_ROWS - 1;   // scrolling region
+static int     vtSX = 0, vtSY = 0;     // saved cursor (ESC 7 / CSI s)
+static uint8_t vtFg = 7, vtBg = 0, vtSFg = 7, vtSBg = 0;
+static bool    vtBold = false, vtUl = false, vtRev = false, vtSBold = false, vtSUl = false, vtSRev = false;
+static bool    vtWrapNext = false;     // a character was written in the last column
+static bool    vtAutoWrap = true, vtAppCursor = false, vtCursorVis = true, vtOrigin = false;
+static bool    vtG0Gfx = false, vtG1Gfx = false, vtShiftOut = false;   // DEC line-drawing set
+static bool    vtTab[VT_COLS];
+// Escape-sequence parser
+enum { VS_TEXT, VS_ESC, VS_CSI, VS_G0, VS_G1, VS_HASH };
+static uint8_t vtPs = VS_TEXT;
+static int     vtPar[16], vtNPar = 0;
+static bool    vtPriv = false, vtParStarted = false;
+// Telnet layer
+enum { VT_TN_DATA, VT_TN_IAC, VT_TN_OPT, VT_TN_SB, VT_TN_SBIAC };
+static uint8_t vtTn = VT_TN_DATA, vtTnCmd = 0;
+static uint8_t vtSb[32]; static int vtSbLen = 0;
+static bool    vtCursorOn = true;
+
+static uint8_t vtCurAttr() {
+  uint8_t fg = vtFg, bg = vtBg;
+  if (vtRev) { uint8_t t = fg; fg = bg; bg = t; }
+  return fg | (bg << 3) | (vtBold ? 0x40 : 0) | (vtUl ? 0x80 : 0);
+}
+// Erased cells take the current background, default foreground.
+static uint8_t vtBlankAttr() { return 7 | ((vtRev ? vtFg : vtBg) << 3); }
+
+static void vtClear(int row, int x0, int x1) {        // inclusive range on one row
+  for (int x = x0; x <= x1; x++) { vtCh[row][x] = ' '; vtAt[row][x] = vtBlankAttr(); }
+  vtDirty[row] = true;
+}
+
+static void vtScrollUp(int top, int bot, int n) {      // lines move up inside top..bot
+  if (n > bot - top + 1) n = bot - top + 1;
+  for (int r = top; r <= bot - n; r++) { memcpy(vtCh[r], vtCh[r + n], VT_COLS); memcpy(vtAt[r], vtAt[r + n], VT_COLS); }
+  for (int r = bot - n + 1; r <= bot; r++) vtClear(r, 0, VT_COLS - 1);
+  for (int r = top; r <= bot; r++) vtDirty[r] = true;
+}
+
+static void vtScrollDown(int top, int bot, int n) {    // lines move down inside top..bot
+  if (n > bot - top + 1) n = bot - top + 1;
+  for (int r = bot; r >= top + n; r--) { memcpy(vtCh[r], vtCh[r - n], VT_COLS); memcpy(vtAt[r], vtAt[r - n], VT_COLS); }
+  for (int r = top; r < top + n; r++) vtClear(r, 0, VT_COLS - 1);
+  for (int r = top; r <= bot; r++) vtDirty[r] = true;
+}
+
+static void vtMoveTo(int x, int y) {
+  vtX = x < 0 ? 0 : x >= VT_COLS ? VT_COLS - 1 : x;
+  vtY = y < 0 ? 0 : y >= VT_ROWS ? VT_ROWS - 1 : y;
+  vtWrapNext = false;
+}
+
+static void vtLineFeed() {
+  if (vtY == vtBot) vtScrollUp(vtTop, vtBot, 1);
+  else if (vtY < VT_ROWS - 1) vtY++;
+}
+
+static void vtReset() {
+  for (int r = 0; r < VT_ROWS; r++) { memset(vtCh[r], ' ', VT_COLS); memset(vtAt[r], 7, VT_COLS); vtDirty[r] = true; }
+  vtDirty[VT_ROWS] = true;
+  vtX = vtY = 0; vtTop = 0; vtBot = VT_ROWS - 1;
+  vtFg = 7; vtBg = 0; vtBold = vtUl = vtRev = false;
+  vtWrapNext = false; vtAutoWrap = true; vtAppCursor = false; vtCursorVis = true; vtOrigin = false;
+  vtG0Gfx = vtG1Gfx = vtShiftOut = false;
+  for (int x = 0; x < VT_COLS; x++) vtTab[x] = (x % 8) == 0 && x;
+  vtPs = VS_TEXT;
+}
+
+static void vtSend(const char* d, int n) {
+  if (vtUp && vtClient.connected()) vtClient.write((const uint8_t*)d, n);
+}
+static void vtSendStr(const char* d) { vtSend(d, strlen(d)); }
+
+// DEC special graphics (ESC ( 0): line drawing shown with ASCII look-alikes.
+static char vtGfx(char c) {
+  switch (c) {
+    case 'j': case 'k': case 'l': case 'm': case 'n': case 't': case 'u': case 'v': case 'w': return '+';
+    case 'q': return '-';
+    case 'x': return '|';
+    case 'a': return '#';
+    case '`': return '*';
+    case 'f': case '~': return 'o';
+    default: return c;
+  }
+}
+
+static void vtPut(char c) {
+  if ((vtShiftOut ? vtG1Gfx : vtG0Gfx) && c >= 0x5F && c <= 0x7E) c = vtGfx(c);
+  if (vtWrapNext) {                     // previous character filled the last column
+    vtWrapNext = false;
+    if (vtAutoWrap) { vtX = 0; vtLineFeed(); }
+  }
+  vtCh[vtY][vtX] = c; vtAt[vtY][vtX] = vtCurAttr(); vtDirty[vtY] = true;
+  if (vtX == VT_COLS - 1) vtWrapNext = true; else vtX++;
+}
+
+static void vtSgr() {
+  if (vtNPar == 0) { vtNPar = 1; vtPar[0] = 0; }
+  for (int i = 0; i < vtNPar; i++) {
+    int p = vtPar[i];
+    if (p == 0) { vtFg = 7; vtBg = 0; vtBold = vtUl = vtRev = false; }
+    else if (p == 1) vtBold = true;
+    else if (p == 4) vtUl = true;
+    else if (p == 7) vtRev = true;
+    else if (p == 22) vtBold = false;
+    else if (p == 24) vtUl = false;
+    else if (p == 27) vtRev = false;
+    else if (p >= 30 && p <= 37) vtFg = p - 30;
+    else if (p == 39) vtFg = 7;
+    else if (p >= 40 && p <= 47) vtBg = p - 40;
+    else if (p == 49) vtBg = 0;
+    else if (p >= 90 && p <= 97) { vtFg = p - 90; vtBold = true; }
+    else if (p >= 100 && p <= 107) vtBg = p - 100;
+  }
+}
+
+static void vtCsi(char f) {
+  int p0 = vtNPar > 0 ? vtPar[0] : 0, p1 = vtNPar > 1 ? vtPar[1] : 0;
+  int n = p0 ? p0 : 1;                  // movement counts default to 1
+  int org = vtOrigin ? vtTop : 0;
+  char b[24];
+  if (vtPriv) {                         // DEC private modes: CSI ? n h / l
+    if (f == 'h' || f == 'l') {
+      bool on = (f == 'h');
+      for (int i = 0; i < vtNPar; i++) switch (vtPar[i]) {
+        case 1:  vtAppCursor = on; break;
+        case 6:  vtOrigin = on; vtMoveTo(0, on ? vtTop : 0); break;
+        case 7:  vtAutoWrap = on; break;
+        case 25: vtCursorVis = on; vtDirty[vtY] = true; break;
+      }
+    }
+    return;
+  }
+  switch (f) {
+    case 'A': vtMoveTo(vtX, max(vtY >= vtTop ? vtTop : 0, vtY - n)); break;
+    case 'B': vtMoveTo(vtX, min(vtY <= vtBot ? vtBot : VT_ROWS - 1, vtY + n)); break;
+    case 'C': vtMoveTo(vtX + n, vtY); break;
+    case 'D': vtMoveTo(vtX - n, vtY); break;
+    case 'E': vtMoveTo(0, vtY + n); break;
+    case 'F': vtMoveTo(0, vtY - n); break;
+    case 'G': case '`': vtMoveTo(n - 1, vtY); break;
+    case 'd': vtMoveTo(vtX, org + n - 1); break;
+    case 'H': case 'f': vtMoveTo((p1 ? p1 : 1) - 1, org + (p0 ? p0 : 1) - 1); break;
+    case 'J':
+      if (p0 == 0) { vtClear(vtY, vtX, VT_COLS - 1); for (int r = vtY + 1; r < VT_ROWS; r++) vtClear(r, 0, VT_COLS - 1); }
+      else if (p0 == 1) { vtClear(vtY, 0, vtX); for (int r = 0; r < vtY; r++) vtClear(r, 0, VT_COLS - 1); }
+      else for (int r = 0; r < VT_ROWS; r++) vtClear(r, 0, VT_COLS - 1);
+      break;
+    case 'K':
+      if (p0 == 0) vtClear(vtY, vtX, VT_COLS - 1);
+      else if (p0 == 1) vtClear(vtY, 0, vtX);
+      else vtClear(vtY, 0, VT_COLS - 1);
+      break;
+    case 'L': if (vtY >= vtTop && vtY <= vtBot) vtScrollDown(vtY, vtBot, n); break;
+    case 'M': if (vtY >= vtTop && vtY <= vtBot) vtScrollUp(vtY, vtBot, n); break;
+    case 'P': {                          // delete n characters, the rest shifts left
+      if (n > VT_COLS - vtX) n = VT_COLS - vtX;
+      memmove(&vtCh[vtY][vtX], &vtCh[vtY][vtX + n], VT_COLS - vtX - n);
+      memmove(&vtAt[vtY][vtX], &vtAt[vtY][vtX + n], VT_COLS - vtX - n);
+      vtClear(vtY, VT_COLS - n, VT_COLS - 1);
+      break;
+    }
+    case '@': {                          // insert n blanks, the rest shifts right
+      if (n > VT_COLS - vtX) n = VT_COLS - vtX;
+      memmove(&vtCh[vtY][vtX + n], &vtCh[vtY][vtX], VT_COLS - vtX - n);
+      memmove(&vtAt[vtY][vtX + n], &vtAt[vtY][vtX], VT_COLS - vtX - n);
+      vtClear(vtY, vtX, vtX + n - 1);
+      break;
+    }
+    case 'X': vtClear(vtY, vtX, min(VT_COLS - 1, vtX + n - 1)); break;
+    case 'm': vtSgr(); break;
+    case 'r': {                          // scrolling region
+      int t = (p0 ? p0 : 1) - 1, bt = (p1 ? p1 : VT_ROWS) - 1;
+      if (t < bt && bt < VT_ROWS) { vtTop = t; vtBot = bt; vtMoveTo(0, vtOrigin ? vtTop : 0); }
+      break;
+    }
+    case 's': vtSX = vtX; vtSY = vtY; break;
+    case 'u': vtMoveTo(vtSX, vtSY); break;
+    case 'n':                            // device status report
+      if (p0 == 6) { snprintf(b, sizeof b, "\x1b[%d;%dR", vtY - org + 1, vtX + 1); vtSendStr(b); }
+      else if (p0 == 5) vtSendStr("\x1b[0n");
+      break;
+    case 'c': if (p0 == 0) vtSendStr("\x1b[?1;2c"); break;   // "I am a VT100 with AVO"
+    case 'g': if (p0 == 0) vtTab[vtX] = false; else if (p0 == 3) memset(vtTab, 0, sizeof vtTab); break;
+  }
+}
+
+// One byte of terminal data (after telnet decoding).
+static void vtByte(uint8_t c) {
+  // C0 controls act everywhere, even inside escape sequences
+  if (c < 0x20 || c == 0x7F) {
+    switch (c) {
+      case 0x07: if (cfgAlarm == 0) startChime(); break;                 // BEL
+      case 0x08: if (vtX > 0) { vtX--; vtWrapNext = false; } break;      // BS
+      case 0x09: { int x = vtX + 1; while (x < VT_COLS - 1 && !vtTab[x]) x++; vtMoveTo(x, vtY); break; }
+      case 0x0A: case 0x0B: case 0x0C: vtLineFeed(); vtWrapNext = false; break;
+      case 0x0D: vtX = 0; vtWrapNext = false; break;
+      case 0x0E: vtShiftOut = true; break;                               // SO: G1
+      case 0x0F: vtShiftOut = false; break;                              // SI: G0
+      case 0x18: case 0x1A: vtPs = VS_TEXT; break;                       // CAN/SUB abort a sequence
+      case 0x1B: vtPs = VS_ESC; break;
+    }
+    return;
+  }
+  switch (vtPs) {
+    case VS_TEXT: vtPut((char)c); break;
+    case VS_ESC:
+      vtPs = VS_TEXT;
+      switch (c) {
+        case '[': vtPs = VS_CSI; vtNPar = 0; vtPriv = false; vtParStarted = false; memset(vtPar, 0, sizeof vtPar); break;
+        case '(': vtPs = VS_G0; break;
+        case ')': vtPs = VS_G1; break;
+        case '#': vtPs = VS_HASH; break;
+        case '7': vtSX = vtX; vtSY = vtY; vtSFg = vtFg; vtSBg = vtBg; vtSBold = vtBold; vtSUl = vtUl; vtSRev = vtRev; break;
+        case '8': vtMoveTo(vtSX, vtSY); vtFg = vtSFg; vtBg = vtSBg; vtBold = vtSBold; vtUl = vtSUl; vtRev = vtSRev; break;
+        case 'D': vtLineFeed(); break;                                   // index
+        case 'E': vtX = 0; vtLineFeed(); break;                          // next line
+        case 'M': if (vtY == vtTop) vtScrollDown(vtTop, vtBot, 1); else if (vtY > 0) vtY--; break;   // reverse index
+        case 'H': vtTab[vtX] = true; break;
+        case 'c': vtReset(); break;
+        case 'Z': vtSendStr("\x1b[?1;2c"); break;
+      }
+      break;
+    case VS_CSI:
+      if (c >= '0' && c <= '9') {
+        if (!vtParStarted) { vtParStarted = true; if (vtNPar == 0) vtNPar = 1; }
+        vtPar[vtNPar - 1] = vtPar[vtNPar - 1] * 10 + (c - '0');
+        if (vtPar[vtNPar - 1] > 9999) vtPar[vtNPar - 1] = 9999;
+      } else if (c == ';') {
+        if (vtNPar == 0) vtNPar = 1;                                     // empty first parameter
+        if (vtNPar < 16) vtNPar++;
+        vtParStarted = true;
+      } else if (c == '?') vtPriv = true;
+      else if (c >= 0x40 && c <= 0x7E) { vtPs = VS_TEXT; vtCsi((char)c); }
+      // other intermediate bytes are ignored
+      break;
+    case VS_G0: vtG0Gfx = (c == '0'); vtPs = VS_TEXT; break;
+    case VS_G1: vtG1Gfx = (c == '0'); vtPs = VS_TEXT; break;
+    case VS_HASH: vtPs = VS_TEXT; break;                                 // line size / alignment test: ignored
+  }
+}
+
+// Telnet decoding for the VT100 connection.
+static void vtTnSend3(uint8_t cmd, uint8_t opt) { uint8_t b[3] = {T_IAC, cmd, opt}; if (vtClient.connected()) vtClient.write(b, 3); }
+
+static void vtTelnetByte(uint8_t b) {
+  switch (vtTn) {
+    case VT_TN_DATA: if (b == T_IAC) vtTn = VT_TN_IAC; else vtByte(b); break;
+    case VT_TN_IAC:
+      if (b == T_IAC) { vtTn = VT_TN_DATA; }                             // escaped 0xFF: not printable here
+      else if (b >= T_WILL && b <= T_DONT) { vtTnCmd = b; vtTn = VT_TN_OPT; }
+      else if (b == T_SB) { vtSbLen = 0; vtTn = VT_TN_SB; }
+      else vtTn = VT_TN_DATA;
+      break;
+    case VT_TN_OPT:
+      vtTn = VT_TN_DATA;
+      if (vtTnCmd == T_DO) {
+        if (b == O_TTYPE || b == 3 /*SGA*/) vtTnSend3(T_WILL, b);
+        else if (b == 31 /*NAWS*/) {                                     // tell the host we are 80 x 24
+          vtTnSend3(T_WILL, b);
+          uint8_t w[9] = {T_IAC, T_SB, 31, 0, VT_COLS, 0, VT_ROWS, T_IAC, T_SE};
+          vtClient.write(w, sizeof w);
+        } else vtTnSend3(T_WONT, b);
+      } else if (vtTnCmd == T_WILL) {
+        if (b == 1 /*ECHO*/ || b == 3 /*SGA*/ || b == O_BINARY) vtTnSend3(T_DO, b);
+        else vtTnSend3(T_DONT, b);
+      }
+      break;
+    case VT_TN_SB:
+      if (b == T_IAC) vtTn = VT_TN_SBIAC;
+      else if (vtSbLen < (int)sizeof vtSb) vtSb[vtSbLen++] = b;
+      break;
+    case VT_TN_SBIAC:
+      if (b == T_SE) {
+        vtTn = VT_TN_DATA;
+        if (vtSbLen >= 2 && vtSb[0] == O_TTYPE && vtSb[1] == 1) {        // TERMINAL-TYPE SEND
+          const uint8_t r[] = {T_IAC, T_SB, O_TTYPE, 0, 'V', 'T', '1', '0', '0', T_IAC, T_SE};
+          vtClient.write(r, sizeof r);
+        }
+      } else { if (b == T_IAC && vtSbLen < (int)sizeof vtSb) vtSb[vtSbLen++] = b; vtTn = VT_TN_SB; }
+      break;
+  }
+}
+
+// Read the telnet connection (also while the 3270 screen is shown).
+static void vtPump() {
+  if (!vtUp) return;
+  if (!vtClient.connected() && !vtClient.available()) {
+    vtUp = false; vtClient.stop();
+    snprintf(vtMsg, sizeof vtMsg, "Connection closed by host");
+    vtDirty[VT_ROWS] = true;
+    return;
+  }
+  uint8_t buf[512];
+  int budget = 4096;                     // bounded per loop so the keyboard stays responsive
+  int avail;
+  while (budget > 0 && (avail = vtClient.available()) > 0) {
+    int n = vtClient.read(buf, min(avail, (int)sizeof buf));
+    if (n <= 0) break;
+    for (int i = 0; i < n; i++) vtTelnetByte(buf[i]);
+    budget -= n;
+  }
+}
+
+static void vtConnect() {
+  int port = atoi(vtPort);
+  if (port < 1 || port > 65535) { snprintf(vtMsg, sizeof vtMsg, "Invalid port"); vtStage = 1; vtFormDirty = true; return; }
+  vtReset();
+  vtStage = 2;
+  snprintf(vtMsg, sizeof vtMsg, "Connecting to %.40s:%d ...", vtHost, port);
+  vtDirty[VT_ROWS] = true;
+  vtService();                           // show the message before the blocking connect
+  vtTn = VT_TN_DATA;
+  if (WiFi.status() == WL_CONNECTED && vtClient.connect(vtHost, port, 5000)) {
+    vtClient.setNoDelay(true);
+    vtUp = true;
+    snprintf(vtMsg, sizeof vtMsg, "Connected");
+  } else {
+    vtUp = false;
+    snprintf(vtMsg, sizeof vtMsg, "Could not connect to %.40s:%d", vtHost, port);
+  }
+  vtDirty[VT_ROWS] = true;
+}
+
+static Color vtColor(uint8_t c, bool bold) {
+  static const Color normal[8] = {Color::Black, Color::BrightRed, Color::BrightGreen, Color::BrightYellow,
+                                  Color::BrightBlue, Color::BrightMagenta, Color::BrightCyan, Color::White};
+  if (bold && c == 0) return Color::BrightBlack;
+  if (bold && c == 7) return Color::BrightWhite;
+  return normal[c & 7];
+}
+
+static void vtDrawForm() {
+  vtFormDirty = false;
+  char b[80];
+  canvas.setBrushColor(Color::Black); canvas.clear();
+  mline(0, "VT100 Telnet", Color::BrightWhite, Color::Blue);
+  snprintf(b, sizeof b, "Host or IPv4 address : %s%s", vtHost, vtStage == 0 ? "_" : "");
+  mline(3, b, vtStage == 0 ? Color::BrightGreen : Color::White);
+  snprintf(b, sizeof b, "Port                 : %s%s", vtPort, vtStage == 1 ? "_" : "");
+  mline(4, b, vtStage == 1 ? Color::BrightGreen : Color::White);
+  if (vtMsg[0]) mline(6, vtMsg, Color::BrightRed);
+  mline(9, "The 3270 session keeps running. Alt+F8 switches between the screens.", Color::BrightCyan);
+  mline(22, "Enter: next / connect   Bksp: delete   Esc or Alt+F8: back to 3270");
+  msep(2); msep(22);
+}
+
+static void vtDrawStatus() {
+  vtDirty[VT_ROWS] = false;
+  char b[80];
+  // 75 characters: with mline's leading space the line ends before column 79
+  snprintf(b, sizeof b, "VT100 %-26.26s %-17.17s Alt+F8 3270  Alt+Q close",
+           vtStage == 2 ? vtHost : "", vtUp ? "CONNECTED" : (vtStage == 2 ? "CLOSED" : ""));
+  mline(VT_ROWS, b, Color::BrightWhite, Color::Blue);
+  if (vtMsg[0] && !vtUp) mline(VT_ROWS - 1, vtMsg, Color::BrightRed);
+}
+
+static void vtDrawRow(int r) {
+  vtDirty[r] = false;
+  char line[VT_COLS + 1];
+  int y = VGA_Y0 + r * CELL_H;
+  int c = 0;
+  while (c < VT_COLS) {                  // draw runs of cells with the same attribute
+    uint8_t at = vtAt[r][c];
+    int s = c, n = 0;
+    while (c < VT_COLS && vtAt[r][c] == at) line[n++] = vtCh[r][c++];
+    bool bold = at & 0x40;
+    flushRun(s * CELL_W, y, line, n, vtColor(at & 7, bold), vtColor((at >> 3) & 7, false), at & 0x80);
+  }
+  if (r == vtY && vtUp && vtCursorVis && vtCursorOn) {    // block cursor
+    char g[2] = {vtCh[r][vtX], 0};
+    flushRun(vtX * CELL_W, y, g, 1, Color::Black, Color::White, false);
+  }
+}
+
+static void vtService() {
+  if (vtStage < 2) { if (vtFormDirty) vtDrawForm(); return; }
+  static uint32_t lastBlink = 0;
+  static int lastCurY = 0;
+  if (millis() - lastBlink > 530) { lastBlink = millis(); vtCursorOn = !vtCursorOn; vtDirty[vtY] = true; }
+  if (lastCurY != vtY) { vtDirty[lastCurY] = true; vtDirty[vtY] = true; lastCurY = vtY; }
+  for (int r = 0; r < VT_ROWS; r++) if (vtDirty[r]) vtDrawRow(r);
+  if (vtDirty[VT_ROWS]) vtDrawStatus();
+}
+
+static void enterVt() {
+  if (overlay != OV_NONE) closeOverlay();
+  vtMode = true;
+  applyFont(true);                       // 25 text rows: 24 for the VT100 + a status line
+  canvas.setBrushColor(Color::Black); canvas.clear();
+  for (int r = 0; r <= VT_ROWS; r++) vtDirty[r] = true;
+  vtFormDirty = true;
+}
+
+static void leaveVt() {
+  vtMode = false;
+  applyFont(false);
+  canvas.setBrushColor(Color::Black); canvas.clear();
+  invalidateRows(); markAll(); cursorOn = true;   // repaint the 3270 screen
+}
+
+static void vtKey(const VirtualKeyItem& k) {
+  if (KALT(k) && k.vk == VK_F8) { leaveVt(); return; }
+  if (vtStage < 2) {                     // host / port form
+    char* f = vtStage == 0 ? vtHost : vtPort;
+    int cap = vtStage == 0 ? 63 : 5;
+    int len = strlen(f);
+    if (k.vk == VK_ESCAPE) { leaveVt(); return; }
+    if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) {
+      if (vtStage == 0) { if (len) { vtStage = 1; vtMsg[0] = 0; } }
+      else vtConnect();
+    } else if (k.vk == VK_BACKSPACE) { if (len) f[len - 1] = 0; }
+    else if (!k.CTRL && k.ASCII > 0x20 && k.ASCII < 0x7F && len < cap) {
+      if (vtStage == 1 && (k.ASCII < '0' || k.ASCII > '9')) return;
+      f[len] = k.ASCII; f[len + 1] = 0;
+    }
+    vtFormDirty = true;
+    return;
+  }
+  if (!vtUp) {                           // session closed: reconnect or new host
+    if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) vtConnect();
+    else if (k.ASCII == 'n' || k.ASCII == 'N' || k.vk == VK_ESCAPE) { vtStage = 0; vtFormDirty = true; canvas.clear(); }
+    return;
+  }
+  if (KALT(k) && (k.vk == VK_q || k.vk == VK_Q)) {   // close the telnet session
+    vtClient.stop(); vtUp = false;
+    snprintf(vtMsg, sizeof vtMsg, "Closed.  Enter: reconnect   N: new host   Alt+F8: 3270");
+    vtDirty[VT_ROWS] = true; vtDirty[vtY] = true;
+    return;
+  }
+  const char* seq = nullptr;
+  char one[2] = {0, 0};
+  switch (k.vk) {
+    case VK_UP:       seq = vtAppCursor ? "\x1bOA" : "\x1b[A"; break;
+    case VK_DOWN:     seq = vtAppCursor ? "\x1bOB" : "\x1b[B"; break;
+    case VK_RIGHT:    seq = vtAppCursor ? "\x1bOC" : "\x1b[C"; break;
+    case VK_LEFT:     seq = vtAppCursor ? "\x1bOD" : "\x1b[D"; break;
+    case VK_HOME:     seq = "\x1b[1~"; break;
+    case VK_END:      seq = "\x1b[4~"; break;
+    case VK_INSERT:   seq = "\x1b[2~"; break;
+    case VK_DELETE:   seq = "\x1b[3~"; break;
+    case VK_PAGEUP:   seq = "\x1b[5~"; break;
+    case VK_PAGEDOWN: seq = "\x1b[6~"; break;
+    case VK_F1: seq = "\x1bOP"; break;
+    case VK_F2: seq = "\x1bOQ"; break;
+    case VK_F3: seq = "\x1bOR"; break;
+    case VK_F4: seq = "\x1bOS"; break;
+    case VK_RETURN: case VK_KP_ENTER: vtSend("\r\0", 2); return;   // telnet newline: CR NUL
+    case VK_BACKSPACE: seq = "\x7f"; break;
+    case VK_TAB:      seq = "\t"; break;
+    case VK_ESCAPE:   seq = "\x1b"; break;
+    default:
+      if (k.CTRL && isalpha(k.ASCII)) one[0] = toupper(k.ASCII) - '@';   // Ctrl+letter
+      else if (k.ASCII > 0 && k.ASCII < 0x7F) one[0] = k.ASCII;
+      if (one[0]) seq = one;
+      break;
+  }
+  if (seq) vtSendStr(seq);
+}
+
 static void openOverlay(uint8_t which) {
+  if (overlay == OV_PING && which != OV_PING) pingStop();
   overlay = which;
   canvas.selectFont(menuFont);          // pop-ups use the larger menu font
   ovDirty = true;
   if (which == OV_CALC) rpnBtn = -1;
 }
 
+static void pingStop();
 static void closeOverlay() {
+  if (overlay == OV_PING) pingStop();   // closing the window stops a running ping
   overlay = OV_NONE;
   applyFont(false);                     // back to the terminal font and row layout
   canvas.setBrushColor(Color::Black); canvas.clear();
   invalidateRows(); markAll();          // repaint the 3270 screen from the buffer
 }
 
+static void pingKey(const VirtualKeyItem& k);
 static void overlayKey(const VirtualKeyItem& k) {
   if (overlay == OV_INFO) { closeOverlay(); return; }   // any key closes the info window
+  if (overlay == OV_PING) { pingKey(k); return; }
   if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
   char c = 0;
   if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) c = '\r';
@@ -4644,15 +5286,24 @@ static void overlayTick() {
   uint32_t now = millis();
   // the info window shows live counters: refresh once a second
   if (overlay == OV_INFO && now - ovLastDraw > 1000) ovDirty = true;
+  if (overlay == OV_PING && pingNew) ovDirty = true;   // new ping output arrived
   if (!ovDirty) return;
   ovDirty = false; ovLastDraw = now;
-  if (overlay == OV_INFO) drawInfo(); else drawCalc();
+  if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing(); else drawCalc();
 }
 
 void loop() {
   alarmService();
+  pingService();
+  vtPump();                             // the telnet session is read whichever screen is shown
   VirtualKeyItem item;
   while (ps2.keyboard()->getNextVirtualKey(&item, 0)) handleKey(item);
+
+  if (vtMode && !menuMode) {            // VT100 screen: keep the 3270 session alive underneath
+    if (sessionUp && client.connected()) hostRead();
+    vtService();
+    return;
+  }
 
   if (menuMode) {
     if (mstate == M_CONN || mstate == M_DELCONF) wifiService();   // retry WiFi only on the connection screens (never while scanning / typing a password)
