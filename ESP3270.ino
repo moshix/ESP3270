@@ -114,6 +114,14 @@
 #include "esp_heap_caps.h"  // DMA-capable/internal RAM diagnostics
 #include "fabgl.h"
 
+// Keyboard-map key cap (used by the setup menu). Declared right after the includes
+// because the Arduino build inserts generated function prototypes before the
+// first function in the file, and those prototypes use this type.
+// One key: width in quarter key-units, the legend printed on it, the 3270
+// function it has here and how that function is coloured.
+enum { KF_NONE, KF_AID, KF_EDIT, KF_RESET };
+struct KeyCap { uint8_t q; const char* name; const char* fn; uint8_t kind; };
+
 using namespace fabgl;
 
 // VirtualKeyItem has LALT/RALT (no combined ALT flag)
@@ -3382,7 +3390,7 @@ static void saveWifiConfig() {
 // ---------------------------------------------------------------------------
 // Menu
 // ---------------------------------------------------------------------------
-enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF };
+enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS };
 enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT };
 constexpr int MAXSCAN = 24, SHOWSCAN = 16;
 
@@ -3419,6 +3427,109 @@ static void mline(int row, const char* s, Color fg = Color::White, Color bg = Co
 }
 
 // ---- WiFi scan (non-blocking) ----
+// Fixed entries after the saved connections in the connection menu:
+// 0 add, 1 delete, 2 WiFi, 3-8 settings, 9 keyboard map (+10 resume, 11 disconnect).
+constexpr int MENU_FIXED = 10;
+
+// Thin horizontal separator at the top edge of menu text row 'row'. Rows are
+// taller than the font, so the top pixel line is spacing and the line never
+// cuts through text. Draw it after the row's text, which fills its own cell.
+static void msep(int row) {
+  int y = VGA_Y0 + row * CELL_H;
+  canvas.setPenColor(Color::Blue);
+  canvas.drawLine(4, y, COLS * CELL_W - 5, y);
+}
+
+// ---- keyboard map ----
+
+// Rows of the main block, each 15 key-units (60 quarters) wide.
+static const KeyCap KB_R1[] = {
+  {4,"`","",0},{4,"1","PA1",KF_AID},{4,"2","PA2",KF_AID},{4,"3","PA3",KF_AID},{4,"4","",0},
+  {4,"5","",0},{4,"6","",0},{4,"7","",0},{4,"8","",0},{4,"9","",0},{4,"0","",0},{4,"-","",0},
+  {4,"=","",0},{8,"Bksp","<DEL",KF_EDIT}};
+static const KeyCap KB_R2[] = {
+  {6,"Tab","TAB",KF_EDIT},{4,"Q","",0},{4,"W","",0},{4,"E","",0},{4,"R","",0},{4,"T","",0},
+  {4,"Y","",0},{4,"U","",0},{4,"I","",0},{4,"O","",0},{4,"P","",0},{4,"[","",0},{4,"]","",0},
+  {6,"\\","",0}};
+static const KeyCap KB_R3[] = {
+  {7,"Caps","",0},{4,"A","",0},{4,"S","",0},{4,"D","",0},{4,"F","",0},{4,"G","",0},{4,"H","",0},
+  {4,"J","",0},{4,"K","",0},{4,"L","",0},{4,";","",0},{4,"'","",0},{9,"Enter","ENTER",KF_AID}};
+static const KeyCap KB_R4[] = {
+  {9,"Shift","PF+12",KF_AID},{4,"Z","",0},{4,"X","",0},{4,"C","",0},{4,"V","",0},{4,"B","",0},
+  {4,"N","",0},{4,"M","",0},{4,",","",0},{4,".","",0},{4,"/","",0},{11,"Shift","PF+12",KF_AID}};
+static const KeyCap KB_R5[] = {
+  {6,"Ctrl","RESET",KF_RESET},{5,"Win","",0},{5,"Alt","PA",KF_AID},{28,"Space","",0},
+  {5,"Alt","",0},{5,"Win","",0},{6,"Ctrl","ENTER",KF_AID}};
+
+static Color keyFnColor(uint8_t kind) {
+  return kind == KF_AID ? Color::BrightCyan : kind == KF_EDIT ? Color::BrightGreen : Color::BrightRed;
+}
+
+// Draw one key cap at pixel (x, y), w x h, with its legend and function centred.
+static void drawKeyCap(int x, int y, int w, int h, const KeyCap& k) {
+  canvas.setBrushColor(Color::Black);
+  int fh = curFontH;
+  canvas.setPenColor(Color::BrightWhite);
+  canvas.drawText(x + (w - (int)strlen(k.name) * CELL_W) / 2, y + 2, k.name);
+  if (k.fn[0]) {
+    canvas.setPenColor(keyFnColor(k.kind));
+    canvas.drawText(x + (w - (int)strlen(k.fn) * CELL_W) / 2, y + 2 + fh, k.fn);
+  }
+  // outline last: the glyph backgrounds of a full-width label would erase it
+  canvas.setPenColor(Color::White);
+  canvas.drawRectangle(x, y, x + w - 1, y + h - 1);
+}
+
+// Lay out a row of keys from left to right; q = quarter key-unit in pixels*4.
+static void drawKeyRow(const KeyCap* row, int n, int x0, int y, int unit, int h) {
+  int qx = 0;                                   // position in quarter units
+  for (int i = 0; i < n; i++) {
+    int x = x0 + qx * unit / 4, w = row[i].q * unit / 4 - 2;   // 2 px gap between keys
+    drawKeyCap(x, y, w, h, row[i]);
+    qx += row[i].q;
+  }
+}
+
+// Draw a PC keyboard with the 3270 function of each mapped key, starting at
+// pixel row y0. Returns the first pixel row below the drawing.
+static int drawKeyboardMap(int y0) {
+  const int unit = 34;                          // one key-unit in pixels
+  const int h = 2 * curFontH + 4;               // two text lines per key
+  const int rowGap = 2;
+  const int mainW = 15 * unit, gap = 12;
+  const int x0 = (COLS * CELL_W - (mainW + gap + 3 * unit)) / 2;   // centre main block + nav cluster
+  const int nx = x0 + mainW + gap;              // left edge of the navigation cluster
+
+  // Function row: Esc, gap, F1-F4, half gap, F5-F8, half gap, F9-F12
+  static const char* fnames[12] = {"F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12"};
+  static const char* fpf[12] = {"PF1","PF2","PF3","PF4","PF5","PF6","PF7","PF8","PF9","PF10","PF11","PF12"};
+  int y = y0;
+  drawKeyCap(x0, y, unit + unit / 4 - 2, h, KeyCap{5, "Esc", "CLEAR", KF_AID});
+  for (int i = 0; i < 12; i++) {
+    int qx = 8 + i * 4 + (i / 4) * 2;           // 2 units in, half-unit gap after F4 and F8
+    drawKeyCap(x0 + qx * unit / 4, y, unit - 2, h, KeyCap{4, fnames[i], fpf[i], KF_AID});
+  }
+  y += h + rowGap + 6;                          // a little extra space under the function row
+
+  // Main block
+  int yr = y;
+  drawKeyRow(KB_R1, sizeof KB_R1 / sizeof KB_R1[0], x0, yr, unit, h); yr += h + rowGap;
+  drawKeyRow(KB_R2, sizeof KB_R2 / sizeof KB_R2[0], x0, yr, unit, h); yr += h + rowGap;
+  drawKeyRow(KB_R3, sizeof KB_R3 / sizeof KB_R3[0], x0, yr, unit, h); yr += h + rowGap;
+  drawKeyRow(KB_R4, sizeof KB_R4 / sizeof KB_R4[0], x0, yr, unit, h); yr += h + rowGap;
+  drawKeyRow(KB_R5, sizeof KB_R5 / sizeof KB_R5[0], x0, yr, unit, h); yr += h + rowGap;
+
+  // Navigation cluster beside rows 1-2, arrow keys beside rows 4-5
+  static const KeyCap nav1[] = {{4,"Ins","INS",KF_EDIT},{4,"Home","HOME",KF_EDIT},{4,"PgUp","PF7",KF_AID}};
+  static const KeyCap nav2[] = {{4,"Del","DEL",KF_EDIT},{4,"End","EEOF",KF_EDIT},{4,"PgDn","PF8",KF_AID}};
+  static const KeyCap arw[]  = {{4,"<","",0},{4,"v","",0},{4,">","",0}};
+  drawKeyRow(nav1, 3, nx, y, unit, h);
+  drawKeyRow(nav2, 3, nx, y + h + rowGap, unit, h);
+  drawKeyCap(nx + unit, y + 3 * (h + rowGap), unit - 2, h, KeyCap{4, "^", "", 0});
+  drawKeyRow(arw, 3, nx, y + 4 * (h + rowGap), unit, h);
+  return yr;
+}
+
 static void scanFailed(const char* why) {
   Serial.printf("WiFi scan failed: %s (heap %u, largest block %u)\n", why,
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
@@ -3575,7 +3686,7 @@ static void openMenu() {
   menuMode = true; menuDirty = true;
   applyFont(true);
   mstate = M_CONN;
-  int total = connCount + 9 + (sessionUp ? 2 : 0);
+  int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
   if (csel >= total) csel = total - 1;
   if (csel < 0) csel = 0;
 }
@@ -3646,7 +3757,8 @@ static void itemLabel(int i, char* out, size_t n) {
     case 6:  snprintf(out, n, "[ Key click: %s - Volume: %u%% - Enter/Left/Right ]", cfgKeyClick ? "on" : "off", (unsigned)cfgKeyClickVolume); break;
     case 7:  snprintf(out, n, "[ Click frequency: %u Hz - Enter/Left/Right ]", (unsigned)cfgKeyClickHz); break;
     case 8:  snprintf(out, n, "[ Click duration: %u ms - Enter/Left/Right ]", (unsigned)cfgKeyClickMs); break;
-    case 9:  snprintf(out, n, "[ Resume session ]"); break;
+    case 9:  snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
+    case 10: snprintf(out, n, "[ Resume session ]"); break;
     default: snprintf(out, n, "[ Disconnect session ]"); break;
   }
 }
@@ -3656,7 +3768,8 @@ static void drawMenu() {
   const Color selFg = Color::Black, selBg = Color::BrightGreen;
   char b[110];
   canvas.setBrushColor(Color::Black); canvas.clear();
-  mline(0, mstate == M_CONN || mstate == M_DELCONF ? "TN3270 - Connections" : "TN3270 - Setup",
+  mline(0, mstate == M_CONN || mstate == M_DELCONF ? "TN3270 - Connections" :
+           mstate == M_KEYS ? "TN3270 - Keyboard map" : "TN3270 - Setup",
         Color::BrightWhite, Color::Blue);
 
   bool wup = (WiFi.status() == WL_CONNECTED);
@@ -3664,7 +3777,7 @@ static void drawMenu() {
   switch (mstate) {
     case M_CONN: {
       if (delMode) {
-        mline(2, "Select the connection to delete", Color::BrightYellow);
+        mline(2, "Select the connection to delete", Color::BrightWhite);
         for (int i = 0; i < connCount; i++) {
           itemLabel(i, b, sizeof b);
           bool sel = (i == csel);
@@ -3681,14 +3794,20 @@ static void drawMenu() {
       if (sessionUp) snprintf(b, sizeof b, "Session : %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
       else           snprintf(b, sizeof b, "Session : none");
       mline(3, b, Color::BrightCyan);
-      int total = connCount + 9 + (sessionUp ? 2 : 0);
+      int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
       for (int i = 0; i < total; i++) {
         itemLabel(i, b, sizeof b);
         bool sel = (i == csel);
-        Color fg = i < connCount ? Color::White : Color::BrightYellow;
+        Color fg = Color::White;
         mline(4 + i, b, sel ? selFg : fg, sel ? selBg : Color::Black);
       }
-      if (total < 19) mline(22, "Up/Down select  Enter/Left/Right adjust  A:add E:edit D:delete W:WiFi Esc:resume");
+      if (total < 19) mline(22, "Up/Down Enter Left/Right   A add  E edit  D delete  W WiFi  K keys  Esc");
+      // Separators: status | connections | add/delete/WiFi | settings | keyboard & session
+      msep(4);
+      if (connCount > 0) msep(4 + connCount);
+      msep(4 + connCount + 3);
+      msep(4 + connCount + 9);
+      if (total < 19) msep(22);
       break;
     }
     case M_WIFI: {
@@ -3705,6 +3824,7 @@ static void drawMenu() {
       for (int i = 0; i < 3; i++)
         mline(6 + i, it[i], i == msel ? selFg : Color::White, i == msel ? selBg : Color::Black);
       mline(22, "Up/Down: select   Enter: choose   Esc: back");
+      msep(5); msep(22);
       break;
     }
     case M_SCAN: {
@@ -3715,12 +3835,13 @@ static void drawMenu() {
         mline(4 + i, b, i == lsel ? selFg : Color::White, i == lsel ? selBg : Color::Black);
       }
       mline(4 + shown, "<enter SSID manually (hidden network)>",
-            lsel == shown ? selFg : Color::BrightYellow, lsel == shown ? selBg : Color::Black);
+            lsel == shown ? selFg : Color::BrightWhite, lsel == shown ? selBg : Color::Black);
       if (!scanCount) {
         snprintf(b, sizeof b, "No networks found (driver reported %d, free heap %uK). Router on 2.4 GHz?", scanRaw, (unsigned)(ESP.getFreeHeap() / 1024));
         mline(3, b, Color::BrightRed);
       }
       mline(22, "Up/Down: select   Enter: choose   R: rescan   Esc: back");
+      msep(4); msep(22);
       break;
     }
     case M_TEXT: {
@@ -3733,27 +3854,47 @@ static void drawMenu() {
       snprintf(b, sizeof b, "> %s", disp);
       mline(5, b, Color::BrightGreen);
       mline(22, tpass ? "Enter: OK   Esc: back   F2: show/hide password" : "Enter: OK   Esc: cancel");
+      msep(5); msep(22);
       break;
     }
     case M_SCANNING:
       snprintf(b, sizeof b, "Scanning for networks ... %us", (unsigned)((millis() - scanStart) / 1000));
-      mline(3, b, Color::BrightYellow);
+      mline(3, b, Color::BrightWhite);
       mline(22, "Esc: cancel");
       break;
     case M_CONNECTING:
       snprintf(b, sizeof b, "Connecting to %s ... %us", pendSsid, (unsigned)((millis() - connStart) / 1000));
-      mline(3, b, Color::BrightYellow);
+      mline(3, b, Color::BrightWhite);
       mline(22, "Esc: cancel");
       break;
     case M_DELCONF:
       if (delIdx >= 0 && delIdx < connCount) {
         snprintf(b, sizeof b, "Delete '%s' (%s:%u)?", saved[delIdx].name, saved[delIdx].host, (unsigned)saved[delIdx].port);
-        mline(3, b, Color::BrightYellow);
+        mline(3, b, Color::BrightWhite);
       }
       mline(5, "Press Y to delete, any other key to cancel.");
       break;
+    case M_KEYS: {
+      // Keyboard picture from row 2 down, then the key legend under it.
+      int yEnd = drawKeyboardMap(VGA_Y0 + 2 * CELL_H);
+      int r = (yEnd - VGA_Y0 + CELL_H - 1) / CELL_H + 1;          // first free text row
+      static const char* legend[] = {
+        "Shift+F1..F12 = PF13..PF24      Shift+PgUp / Shift+PgDn = PF19 / PF20",
+        "Alt+1 / Alt+2 / Alt+3 = PA1 / PA2 / PA3      Esc = CLEAR",
+        "Enter, keypad Enter, right Ctrl = ENTER      left Ctrl = RESET",
+        "Tab / Shift+Tab = next / previous field      Home = first input field",
+        "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
+        "Alt+F12 or Ctrl+Alt+W = this setup menu",
+      };
+      for (int i = 0; i < 6 && r + i < 22; i++) mline(r + i, legend[i], Color::White);
+      if (r > 2) msep(r);
+      mline(22, "Cyan: 3270 AID key   Green: editing   Red: reset      any key: back");
+      msep(22);
+      break;
+    }
   }
-  if (mmsg[0]) mline(23, mmsg, Color::BrightYellow);
+  if (mmsg[0]) mline(23, mmsg, Color::BrightWhite);
+  msep(24);                                 // version line
   snprintf(b, sizeof b, "%*s", 56, "ESP3270 by Centar - Version 2.0"); // centred credit and version
   mline(24, b, Color::Cyan);
 }
@@ -3815,7 +3956,7 @@ static void menuKey(const VirtualKeyItem& k) {
         else if (enter) { delIdx = csel; delMode = false; mstate = M_DELCONF; }
         break;
       }
-      int total = connCount + 9 + (sessionUp ? 2 : 0);
+      int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
       if (csel >= total) csel = total - 1;
       if (k.vk == VK_ESCAPE || hot) { if (sessionUp) closeMenu(); return; }
       if (csel == connCount + 5 && (k.vk == VK_LEFT || k.vk == VK_RIGHT)) {
@@ -3856,6 +3997,7 @@ static void menuKey(const VirtualKeyItem& k) {
       else if ((k.ASCII == 'e' || k.ASCII == 'E') && csel < connCount) beginEdit(csel);
       else if ((k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') && csel < connCount) { delIdx = csel; mstate = M_DELCONF; }
       else if (k.ASCII == 'w' || k.ASCII == 'W') { mstate = M_WIFI; msel = 0; }
+      else if (k.ASCII == 'k' || k.ASCII == 'K') mstate = M_KEYS;
       else if (enter) {
         if (csel < connCount) { connectTo(csel); return; }
         switch (csel - connCount) {
@@ -3891,8 +4033,9 @@ static void menuKey(const VirtualKeyItem& k) {
             prefs.putUChar("kcdur", cfgKeyClickMs);
             snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
             break;
-          case 9: closeMenu(); return;
-          case 10: disconnectSession(); break;
+          case 9: mstate = M_KEYS; break;
+          case 10: closeMenu(); return;
+          case 11: disconnectSession(); break;
         }
       }
       break;
@@ -3954,6 +4097,10 @@ static void menuKey(const VirtualKeyItem& k) {
         WiFi.disconnect(); netLastTry = 0;
         mstate = M_WIFI; snprintf(mmsg, sizeof mmsg, "Cancelled");
       }
+      break;
+
+    case M_KEYS:                       // keyboard map: any key goes back
+      mstate = M_CONN;
       break;
 
     case M_DELCONF:
