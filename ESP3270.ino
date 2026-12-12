@@ -327,10 +327,13 @@ WiFiClient      client;
 
 // Screen buffer. fab[]: bit7 = this cell is a field attribute,
 // bits0-5 = attribute (0x20 prot, 0x10 numeric, 0x0C intensity, 0x01 MDT)
-static uint8_t chb[MAXN];   // EBCDIC characters
-static uint8_t fab[MAXN];   // field attributes
-static uint8_t xfg[MAXN];   // extended colour (3270 code, 0 = default)
-static uint8_t xhl[MAXN];   // extended highlight (0 = default)
+// The screen planes, the send buffer and the VT100 screen are allocated at
+// startup (allocBuffers), in PSRAM when the board has it: internal RAM is
+// needed for WiFi and for the stacks of the SSH tasks.
+static uint8_t* chb;        // EBCDIC characters      [MAXN]
+static uint8_t* fab;        // field attributes       [MAXN]
+static uint8_t* xfg;        // extended colour (3270 code, 0 = default)
+static uint8_t* xhl;        // extended highlight (0 = default)
 static uint32_t rowHash[MAXROWS + 1];   // hash of what each row currently shows on the monitor
 static bool     rowValid[MAXROWS + 1];
 static bool    dirty[MAXROWS + 1];   // [ROWS] = status line
@@ -384,7 +387,8 @@ static uint8_t sbBuf[64]; static int sbLen = 0;
 static uint8_t* rec = nullptr; static int recCap = 0, recLen = 0;
 static bool recOverflow = false;           // bytes were dropped from the current record
 static bool locOn[3], remOn[3];            // BINARY, TTYPE, EOR
-static uint8_t outb[7000]; static int outLen = 0;
+constexpr int OUTB_SIZE = 7000;
+static uint8_t* outb; static int outLen = 0;   // [OUTB_SIZE], see allocBuffers
 static uint8_t curFg = 0, curHl = 0;       // current SA state while parsing a write
 
 static inline bool isFA(int a) { return fab[a] & 0x80; }
@@ -432,8 +436,8 @@ static void touch(int a) { dirty[(a % N) / COLS] = true; }
 static void markOIA() { dirty[ROWS] = true; }
 
 static void clearBuffer() {
-  memset(chb, 0, sizeof chb); memset(fab, 0, sizeof fab);
-  memset(xfg, 0, sizeof xfg); memset(xhl, 0, sizeof xhl);
+  memset(chb, 0, MAXN); memset(fab, 0, MAXN);
+  memset(xfg, 0, MAXN); memset(xhl, 0, MAXN);
 }
 
 // ---------------------------------------------------------------------------
@@ -2793,7 +2797,7 @@ static bool netSend(const uint8_t* d, size_t n) {
 static void tx(const uint8_t* d, size_t n) { netSend(d, n); }
 static void txIAC(uint8_t cmd, uint8_t opt) { uint8_t b[3] = {T_IAC, cmd, opt}; tx(b, 3); }
 
-static void oAdd(uint8_t b) { if (outLen < (int)sizeof outb - 4) outb[outLen++] = b; }
+static void oAdd(uint8_t b) { if (outLen < OUTB_SIZE - 4) outb[outLen++] = b; }
 static void oData(uint8_t b) { oAdd(b); if (b == 0xFF) oAdd(0xFF); }
 static void oAddr(int a) { oData(ADDR12[(a >> 6) & 0x3F]); oData(ADDR12[a & 0x3F]); }
 
@@ -4513,10 +4517,13 @@ static void hostService() {
 }
 
 // ---------------------------------------------------------------------------
+static void allocBuffers();
+
 void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println("\n=== hercules_tn3270 version 2.6 build 62 ===");
+  allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
   prefs.begin("tn3270", false);
@@ -4934,8 +4941,8 @@ static char    vtMsg[64] = "";
 static bool    vtFormDirty = true;     // redraw the host/port form
 // Screen: character and packed attribute per cell.
 // attr bits 0-2 foreground, 3-5 background, 6 bold, 7 underline.
-static char    vtCh[VT_ROWS][VT_COLS];
-static uint8_t vtAt[VT_ROWS][VT_COLS];
+static char    (*vtCh)[VT_COLS];       // [VT_ROWS][VT_COLS], see allocBuffers
+static uint8_t (*vtAt)[VT_COLS];
 static bool    vtDirty[VT_ROWS + 1];   // [VT_ROWS] = status line
 static int     vtX = 0, vtY = 0;       // cursor
 static int     vtTop = 0, vtBot = VT_ROWS - 1;   // scrolling region
@@ -5022,13 +5029,28 @@ static void vtReset() {
 // The host-key question and the password prompt are printed into the
 // terminal and answered there, the way OpenSSH does it.
 // ---------------------------------------------------------------------------
-constexpr uint32_t SSH_STACK = 40960, SSH_STACK_MIN = 28672;   // task stacks must be internal RAM
+constexpr uint32_t SSH_STACK = 32768, SSH_STACK_MIN = 24576;   // task stacks must be internal RAM
+constexpr uint32_t SSH_KEEP_FREE = 16384;   // internal RAM left for WiFi after a task starts
 static StreamBufferHandle_t sshRx = nullptr, sshTx = nullptr;
 static volatile bool sshAlive = false;  // client task running
 static volatile bool sshStop = false;   // the screen asks the client task to end
 static char sshHost[64], sshUser[33];
 static int  sshPort = 22;
 static bool libsshReady = false;
+
+// Start an SSH task with the largest stack that still leaves SSH_KEEP_FREE
+// bytes of internal RAM for WiFi and lwIP; false if there is not enough.
+static bool sshSpawn(TaskFunction_t fn, const char* name) {
+  for (uint32_t st : {SSH_STACK, SSH_STACK_MIN}) {
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < st ||
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < st + SSH_KEEP_FREE) continue;
+    if (xTaskCreatePinnedToCore(fn, name, st, nullptr, 1, nullptr, 0) == pdPASS) return true;
+  }
+  Serial.printf("%s: not enough internal RAM (free %u, largest block %u)\n", name,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  return false;
+}
 
 // Stream buffer whose storage is in PSRAM when there is some (FreeRTOS would
 // otherwise take it from scarce internal RAM).
@@ -5223,8 +5245,7 @@ static bool sshStart() {
   strlcpy(sshUser, vtUser, sizeof sshUser);
   sshPort = atoi(vtPort);
   sshStop = false; sshAlive = true;
-  if (xTaskCreatePinnedToCore(sshClientTask, "sshc", SSH_STACK, nullptr, 1, nullptr, 0) == pdPASS ||
-      xTaskCreatePinnedToCore(sshClientTask, "sshc", SSH_STACK_MIN, nullptr, 1, nullptr, 0) == pdPASS) return true;
+  if (sshSpawn(sshClientTask, "sshc")) return true;
   sshAlive = false;
   return false;
 }
@@ -5728,6 +5749,22 @@ static void overlayTick() {
   if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing(); else drawCalc();
 }
 
+// PSRAM first, internal RAM as the fallback; zero-filled. A board that has
+// neither cannot run, so stop with a message instead of crashing later.
+static void* bigAlloc(size_t n) {
+  void* p = heap_caps_calloc(1, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = calloc(1, n);
+  if (!p) { Serial.printf("out of memory allocating %u bytes\n", (unsigned)n); for (;;) delay(1000); }
+  return p;
+}
+static void allocBuffers() {
+  chb = (uint8_t*)bigAlloc(MAXN); fab = (uint8_t*)bigAlloc(MAXN);
+  xfg = (uint8_t*)bigAlloc(MAXN); xhl = (uint8_t*)bigAlloc(MAXN);
+  outb = (uint8_t*)bigAlloc(OUTB_SIZE);
+  vtCh = (char(*)[VT_COLS])bigAlloc(VT_ROWS * VT_COLS);
+  vtAt = (uint8_t(*)[VT_COLS])bigAlloc(VT_ROWS * VT_COLS);
+}
+
 // ---------------------------------------------------------------------------
 // SSH admin server (port 22). Runs only while an admin password is set in
 // the setup menu. Log in with:  ssh admin@<board IP>
@@ -6137,11 +6174,7 @@ static void admService() {
   if (!admDone) admDone = xSemaphoreCreateBinary();
   if (admAlive || !admOut || !admDone || !sshInit()) { close(c); return; }
   admFd = c; admAlive = true;
-  if (xTaskCreatePinnedToCore(admTask, "sshd", SSH_STACK, nullptr, 1, nullptr, 0) != pdPASS &&
-      xTaskCreatePinnedToCore(admTask, "sshd", SSH_STACK_MIN, nullptr, 1, nullptr, 0) != pdPASS) {
-    admAlive = false; close(c);
-    Serial.println("ssh admin: not enough memory for a session");
-  }
+  if (!sshSpawn(admTask, "sshd")) { admAlive = false; close(c); }
 }
 
 void loop() {
