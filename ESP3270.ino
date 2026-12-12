@@ -3020,7 +3020,9 @@ static bool typeChar(uint8_t asc) {
   if (insertMode) {
     int d = fieldTail(cur);
     int last = (cur + d) % N;
-    if (chb[last] != 0 && d > 0) { inhibit("X FIELD FULL"); return false; }
+    // A non-null in the last cell means nothing can be shifted in, including
+    // when the cursor itself is on that last cell.
+    if (chb[last] != 0) { inhibit("X FIELD FULL"); return false; }
     // move each character together with its own colour and highlight
     for (int i = d; i > 0; i--) {
       int to = (cur + i) % N, from = (cur + i - 1) % N;
@@ -3091,7 +3093,13 @@ static void handleKey(const VirtualKeyItem& k) {
       case VK_END:      accepted = eraseEOF(); break;
       case VK_INSERT:   insertMode = !insertMode; markOIA(); accepted = true; break;
       case VK_DELETE:   accepted = deleteChar(); break;
-      case VK_BACKSPACE: setCursor(cur - 1); accepted = deleteChar(); break;
+      case VK_BACKSPACE: {
+        // Only step back if the previous cell is still inside the same field;
+        // never park the cursor on a field attribute byte.
+        int prev = (cur - 1 + N) % N;
+        if (isFA(prev)) { inhibit("X PROTECTED"); break; }
+        setCursor(prev); accepted = deleteChar(); break;
+      }
       default:
         if (!k.CTRL && !KALT(k) && k.ASCII >= 0x20 && k.ASCII < 0x7F)
           accepted = typeChar(k.ASCII);
@@ -3106,6 +3114,7 @@ static void handleKey(const VirtualKeyItem& k) {
 // ---------------------------------------------------------------------------
 static Color mapColor(uint8_t c) {
   switch (c) {
+    case 0xF0: return Color::BrightWhite;   // neutral: white on a display
     case 0xF1: return Color::BrightBlue;
     case 0xF2: return Color::BrightRed;
     case 0xF3: return Color::BrightMagenta;
@@ -3269,6 +3278,9 @@ static void onConnected() {
 // ---------------------------------------------------------------------------
 static bool sessionWanted = false;   // the user picked a connection
 static bool sessionUp = false;       // TCP session to the host is established
+// When hostService started waiting for WiFi (0 = not waiting). File scope so a
+// new connection attempt can restart the 30 s window.
+static uint32_t wifiWaitStart = 0;
 static char curConnName[24] = "";
 
 // ---------------------------------------------------------------------------
@@ -3598,6 +3610,7 @@ static void connectTo(int idx) {
   prefs.putChar("last", (int8_t)idx);
   sessionWanted = true;
   netLastTry = 0;
+  wifiWaitStart = 0;   // give this attempt its own full 30 s to bring WiFi up
   char msg[120];
   snprintf(msg, sizeof msg, "Connecting to %s (%s:%u)...", curConnName, cfgHost, (unsigned)cfgPort);
   if (cfgRows != ROWS) setScreenRows(cfgRows);
@@ -4025,12 +4038,13 @@ static void wifiService() {
 static void hostService() {
   if (!sessionWanted) { openMenu(); return; }
 
-  static uint32_t wifiWaitStart = 0;
   if (WiFi.status() != WL_CONNECTED) {
     if (!wifiWaitStart) wifiWaitStart = millis();
     if (millis() - wifiWaitStart > 30000) {          // WiFi didn't come up: back to the menu
       wifiWaitStart = 0;
       sessionWanted = false;
+      client.stop(); sessionUp = false;   // the old session can't survive; don't leave it half-open
+      kbLocked = true;
       snprintf(mmsg, sizeof mmsg, "WiFi did not connect - check WiFi settings");
       openMenu();
       return;
