@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar  -  Version 2.1 (Build58)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 2.1 (Build58)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -104,7 +104,7 @@
  *   TERM_FONT_H   0 = automatic; 14 or 9 limits the biggest font used
  *   KEY_BRACKET_L / KEY_BRACKET_R   EBCDIC codes sent for [ and ]  (0xAD/0xBD, or 0xBA/0xBB for CP037)
  *
- * Credit: ESP3270 by Centar
+ * Credit: ESP3270 by Centar, Extensions by Moshix
  */
 
 #include <WiFi.h>
@@ -3962,7 +3962,7 @@ static void drawMenu() {
   }
   if (mmsg[0]) mline(23, mmsg, Color::BrightWhite);
   msep(24);                                 // version line
-  snprintf(b, sizeof b, "%*s", 56, "ESP3270 by Centar - Version 2.1"); // centred credit and version
+  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version 2.1"); // centred credit and version
   mline(24, b, Color::Cyan);
 }
 
