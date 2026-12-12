@@ -324,6 +324,15 @@ static char     cfgSsid[33] = "", cfgPass[65] = "", cfgHost[64] = "";
 static uint16_t cfgPort = 3270;
 static uint32_t netLastTry = 0;
 static uint32_t netConnAt = 0, netRx = 0;
+static uint32_t netTx = 0;          // bytes sent to the host this session
+static uint32_t netLastRxAt = 0;    // millis() of the last byte received (0 = none yet)
+static bool     netTxFailed = false; // a send was cut short: the session is broken
+// Pop-up windows over the 3270 screen: Alt+F11 session info, Alt+F10 calculator.
+enum { OV_NONE, OV_INFO, OV_CALC };
+static uint8_t overlay = OV_NONE;
+static void openOverlay(uint8_t which);
+static void closeOverlay();
+static void overlayKey(const VirtualKeyItem& k);
 static bool     netProbed = false;
 static bool     menuMode = false, menuDirty = false;
 static void openMenu();
@@ -2665,7 +2674,22 @@ static void putText(int row, int col, const char* s) {
 // ---------------------------------------------------------------------------
 // Telnet output
 // ---------------------------------------------------------------------------
-static void tx(const uint8_t* d, size_t n) { if (client.connected()) client.write(d, n); }
+// Send to the host. WiFiClient::write can return early on a congested link;
+// a partial 3270 record (missing its IAC EOR) would leave the host waiting and
+// corrupt everything after it, so a short write ends the session instead.
+static bool netSend(const uint8_t* d, size_t n) {
+  if (!client.connected()) return false;
+  size_t sent = client.write(d, n);
+  netTx += sent;
+  if (sent != n) {
+    Serial.printf("net: send cut short (%u of %u bytes), closing the session\n", (unsigned)sent, (unsigned)n);
+    netTxFailed = true;
+    client.stop();
+    return false;
+  }
+  return true;
+}
+static void tx(const uint8_t* d, size_t n) { netSend(d, n); }
 static void txIAC(uint8_t cmd, uint8_t opt) { uint8_t b[3] = {T_IAC, cmd, opt}; tx(b, 3); }
 
 static void oAdd(uint8_t b) { if (outLen < (int)sizeof outb - 4) outb[outLen++] = b; }
@@ -2713,14 +2737,14 @@ static void sendScreen(uint8_t aid, int mode) {
   }
   if (mode != 0) Serial.printf("3270 TX header: %02X %02X %02X\n", outb[0], outb[1], outb[2]);
   oAdd(T_IAC); oAdd(T_EOR);
-  size_t sent = client.connected() ? client.write(outb, outLen) : 0;
+  size_t sent = netSend(outb, outLen) ? (size_t)outLen : 0;
   Serial.printf("3270 TX: record bytes=%d sent=%u (including IAC EOR)\n", outLen, (unsigned)sent);
 }
 
 static bool sendAID(uint8_t aid) {
   if (!client.connected()) { inhibit("X NOT CONNECTED"); return false; }
   bool shortRead = (aid == AID_CLEAR || aid == AID_PA1 || aid == AID_PA2 || aid == AID_PA3);
-  if (aid == AID_CLEAR) { clearBuffer(); setCursor(0); markAll(); }
+  if (aid == AID_CLEAR) { setLogicalSize(false); clearBuffer(); setCursor(0); markAll(); }   // Clear returns to the default size
   sendScreen(aid, shortRead ? 0 : 1);
   kbLocked = true; markOIA();
   return true;
@@ -2737,19 +2761,32 @@ static void setFA(int a, uint8_t attr, uint8_t fg, uint8_t hl) {
   fab[a] = 0x80 | (attr & 0x3F); chb[a] = 0; xfg[a] = fg; xhl[a] = hl;
 }
 
-static void hostWrite(const uint8_t* d, int dn, bool erase) {
+// 3270 screen sizes: Erase/Write, Clear and a plain Erase/Reset select the
+// default 24x80 screen; Erase/Write Alternate and Erase/Reset with its
+// alternate flag select the configured size (ROWS x 80). Only N, the logical
+// buffer size, changes: the display keeps its ROWS layout and the rows past
+// the default size are drawn blank, as on a real 3278-3/-4.
+static void setLogicalSize(bool alternate) {
+  int n = (alternate ? ROWS : 24) * COLS;
+  if (n != N) { N = n; Serial.printf("3270: %s screen size, %d cells\n", alternate ? "alternate" : "default", N); }
+}
+
+static void hostWrite(const uint8_t* d, int dn, bool erase, bool alternate) {
   if (dn < 2) return;
   uint8_t wcc = d[1];
   Serial.printf("3270 RX: WCC=%02X erase=%d screen=%d\n", wcc, erase, N);
-  if (erase) { clearBuffer(); cur = 0; }
+  if (erase) { setLogicalSize(alternate); clearBuffer(); cur = 0; }
   if (wcc & 0x01) for (int a = 0; a < N; a++) if (isFA(a)) fab[a] &= ~1;
   curFg = curHl = 0;
   oiaMsg[0] = 0;
 
   int ba = cur;
   int i = 2;
+  bool lastWasText = false;              // previous byte was a data character (for PT)
   while (i < dn) {
     uint8_t b = d[i++];
+    bool isText = (b == 0x08) || !(b == 0x11 || b == 0x1D || b == 0x29 || b == 0x28 ||
+                                   b == 0x2C || b == 0x13 || b == 0x05 || b == 0x3C || b == 0x12);
     switch (b) {
       case 0x11:  // SBA
         if (i + 1 < dn + 0) { ba = decodeAddr(d[i], d[i + 1]); } i += 2; break;
@@ -2790,10 +2827,20 @@ static void hostWrite(const uint8_t* d, int dn, bool erase) {
       case 0x13:  // IC
         cur = ba; Serial.printf("3270 RX IC: cursor=%d\n", cur); break;
       case 0x05: { // PT
+        // Program Tab: move to the first data cell of the next unprotected
+        // field. When PT directly follows data characters it also nulls the
+        // rest of the current field (hosts use this to clear trailing data).
+        // The search does not wrap: past the last cell the address becomes 0.
+        bool nullRest = lastWasText;
+        bool inField = true;                 // still in the field PT started in
         int pos = ba;
-        for (int k = 0; k < N; k++) {
-          if (isFA(pos) && !(fab[pos] & 0x20)) { ba = (pos + 1) % N; break; }
-          pos = (pos + 1) % N;
+        ba = 0;
+        while (pos < N) {
+          if (isFA(pos)) {
+            inField = false;
+            if (!(fab[pos] & 0x20)) { ba = (pos + 1) % N; break; }
+          } else if (nullRest && inField) chb[pos] = 0;
+          pos++;
         }
         break;
       }
@@ -2829,6 +2876,7 @@ static void hostWrite(const uint8_t* d, int dn, bool erase) {
         ba = (ba + 1) % N;
         break;
     }
+    lastWasText = isText;
   }
   Serial.printf("3270 RX end: BA=%d cursor=%d\n", ba, cur);
   if (wcc & 0x02) kbLocked = false;
@@ -2892,7 +2940,10 @@ static void handleWSF(const uint8_t* d, int n) {
       else if (type == 0xF2) sendScreen(AID_NONE, 2);
       else if (type == 0xF6 || type == 0x6E) sendScreen(AID_NONE, 1);
     }
-    else if (id == 0x03) { clearBuffer(); setCursor(0); markAll(); }               // Erase/Reset
+    else if (id == 0x03) {                                                          // Erase/Reset
+      setLogicalSize(len >= 4 && (d[i + 3] & 0x80));   // flag 0x80: use the alternate size
+      clearBuffer(); setCursor(0); markAll();
+    }
     else if (id == 0x40 && len >= 5) {                                              // Outbound 3270DS
       // Only Write, Erase/Write (Alternate) and Erase All Unprotected are valid
       // here. Passing anything else (e.g. a nested WSF) to processCommand let a
@@ -2911,8 +2962,9 @@ static void processCommand(const uint8_t* d, int n) {
   if (n < 1) return;
   Serial.printf("cmd 0x%02X len %d\n", d[0], n);
   switch (d[0]) {
-    case 0x01: case 0xF1: hostWrite(d, n, false); break;                          // Write
-    case 0x05: case 0xF5: case 0x0D: case 0x7E: hostWrite(d, n, true); break;    // Erase/Write (Alt)
+    case 0x01: case 0xF1: hostWrite(d, n, false, false); break;                   // Write
+    case 0x05: case 0xF5: hostWrite(d, n, true, false); break;                    // Erase/Write: default size
+    case 0x0D: case 0x7E: hostWrite(d, n, true, true); break;                     // Erase/Write Alternate
     case 0x0F: case 0x6F: eraseAllUnprotected(); break;                           // Erase All Unprotected
     case 0x02: case 0xF2: sendScreen(AID_NONE, 2); break;                         // Read Buffer
     case 0x06: case 0xF6: case 0x0E: case 0x6E: sendScreen(AID_NONE, 1); break;  // Read Modified
@@ -3075,6 +3127,10 @@ static void handleKey(const VirtualKeyItem& k) {
   if (!k.down) return;
   if (menuMode) { menuKey(k); return; }
   if ((KALT(k) && k.vk == VK_F12) || (k.CTRL && KALT(k) && k.vk == VK_W)) { openMenu(); return; }
+  // Pop-ups work even while the keyboard is locked; while one is open it takes every key.
+  if (KALT(k) && k.vk == VK_F11) { if (overlay == OV_INFO) closeOverlay(); else openOverlay(OV_INFO); return; }
+  if (KALT(k) && k.vk == VK_F10) { if (overlay == OV_CALC) closeOverlay(); else openOverlay(OV_CALC); return; }
+  if (overlay != OV_NONE) { overlayKey(k); return; }
   cursorOn = true;
   if (k.vk == VK_LCTRL) { kbLocked = false; insertMode = false; oiaMsg[0] = 0; markOIA(); startKeyClick(); return; }
   if (kbLocked) { inhibit("X SYSTEM"); return; }
@@ -3199,6 +3255,8 @@ static void render() {
       bool inv = (hl == 0xF2) ^ flashOn;
       if (inv) { Color t = fg; fg = (bg == Color::Black && fg == Color::Black) ? Color::White : bg; bg = t; }
 
+      // Cells past the logical screen (default size on a larger model) are blank.
+      if (a >= N) { ch = ' '; ul = false; bg = Color::Black; fg = Color::White; }
       // Non-display fields must conceal highlighting as well as data.
       // Attribute cells are always blank and unhighlighted: the field starts in
       // the next cell, so the field's underline/reverse must not touch this one.
@@ -3273,6 +3331,7 @@ static void render() {
 static void onConnected() {
   Serial.println("net: host connected");
   netConnAt = millis(); netRx = 0; netProbed = false;
+  netTx = 0; netLastRxAt = 0; netTxFailed = false;
   memset(locOn, 0, sizeof locOn); memset(remOn, 0, sizeof remOn);
   allocRecBuf();
   tstate = S_DATA; recLen = 0; recOverflow = false;
@@ -3683,6 +3742,7 @@ static void startConnect() {
 
 // ---- open / close ----
 static void openMenu() {
+  overlay = OV_NONE;                    // a pop-up never survives into the menu
   menuMode = true; menuDirty = true;
   applyFont(true);
   mstate = M_CONN;
@@ -3791,22 +3851,29 @@ static void drawMenu() {
         if (wup) { String ip = WiFi.localIP().toString(); size_t l = strlen(b); snprintf(b + l, sizeof b - l, "  IP %s", ip.c_str()); }
       } else snprintf(b, sizeof b, "WiFi    : not set up (choose WiFi settings)");
       mline(2, b, Color::BrightCyan);
-      if (sessionUp) snprintf(b, sizeof b, "Session : %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
-      else           snprintf(b, sizeof b, "Session : none");
-      mline(3, b, Color::BrightCyan);
       int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
+      // Up to 20 items fit in rows 4-22 only if the list starts one row higher:
+      // with a full list the "Session :" line is dropped (the Resume /
+      // Disconnect items already show there is a session), so the last item
+      // never lands on the message line (row 23).
+      int top = (total > 19) ? 3 : 4;
+      if (top == 4) {
+        if (sessionUp) snprintf(b, sizeof b, "Session : %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
+        else           snprintf(b, sizeof b, "Session : none");
+        mline(3, b, Color::BrightCyan);
+      }
       for (int i = 0; i < total; i++) {
         itemLabel(i, b, sizeof b);
         bool sel = (i == csel);
         Color fg = Color::White;
-        mline(4 + i, b, sel ? selFg : fg, sel ? selBg : Color::Black);
+        mline(top + i, b, sel ? selFg : fg, sel ? selBg : Color::Black);
       }
       if (total < 19) mline(22, "Up/Down Enter Left/Right   A add  E edit  D delete  W WiFi  K keys  Esc");
       // Separators: status | connections | add/delete/WiFi | settings | keyboard & session
-      msep(4);
-      if (connCount > 0) msep(4 + connCount);
-      msep(4 + connCount + 3);
-      msep(4 + connCount + 9);
+      msep(top);
+      if (connCount > 0) msep(top + connCount);
+      msep(top + connCount + 3);
+      msep(top + connCount + 9);
       if (total < 19) msep(22);
       break;
     }
@@ -4220,11 +4287,13 @@ static void hostService() {
   }
 
   if (!client.connected()) {            // closed by the host (logoff, reset, ...)
-    Serial.printf("net: connection closed by host after %lu ms (received %lu bytes)\n",
-                  (unsigned long)(millis() - netConnAt), (unsigned long)netRx);
+    Serial.printf("net: connection closed after %lu ms (received %lu bytes)%s\n",
+                  (unsigned long)(millis() - netConnAt), (unsigned long)netRx,
+                  netTxFailed ? " - send failed" : "");
     client.stop();
     sessionUp = false; sessionWanted = false;
-    snprintf(mmsg, sizeof mmsg, "Connection to %s closed by host", curConnName);
+    if (netTxFailed) snprintf(mmsg, sizeof mmsg, "Connection to %s lost (send failed)", curConnName);
+    else             snprintf(mmsg, sizeof mmsg, "Connection to %s closed by host", curConnName);
     setStatus("OFFLINE");
     kbLocked = true;
     openMenu();
@@ -4236,7 +4305,7 @@ static void hostService() {
   while ((avail = client.available()) > 0) {
     int n = client.read(buf, avail > (int)sizeof buf ? sizeof buf : avail);
     if (n <= 0) break;
-    netRx += n;
+    netRx += n; netLastRxAt = millis();
     for (int i = 0; i < n; i++) telnetByte(buf[i]);
   }
   // Some servers wait for the client to speak first: if the host is silent, offer TERMINAL-TYPE.
@@ -4368,6 +4437,218 @@ void setup() {
   Serial.println("setup done");
 }
 
+// ---------------------------------------------------------------------------
+// Pop-up windows (Alt+F11 session info, Alt+F10 RPN calculator)
+// Drawn in pixels over the 3270 screen with the menu font; the screen is
+// repainted from the buffer when the pop-up closes.
+// ---------------------------------------------------------------------------
+static bool     ovDirty = false;
+static uint32_t ovLastDraw = 0;
+
+// Draw a framed window: title bar in blue, body black. Returns the body's top y.
+static int ovFrame(int x, int y, int w, int h, const char* title) {
+  int fh = menuFontH;
+  canvas.setBrushColor(Color::Black);
+  canvas.fillRectangle(x, y, x + w - 1, y + h - 1);
+  canvas.setBrushColor(Color::Blue);
+  canvas.fillRectangle(x, y, x + w - 1, y + fh + 3);
+  canvas.setPenColor(Color::BrightWhite);
+  canvas.drawText(x + 8, y + 2, title);
+  canvas.setPenColor(Color::White);
+  canvas.drawRectangle(x, y, x + w - 1, y + h - 1);
+  canvas.drawRectangle(x + 1, y + 1, x + w - 2, y + h - 2);
+  canvas.setBrushColor(Color::Black);
+  return y + fh + 8;
+}
+
+// "12 s", "3 min 4 s", "2 h 5 min"
+static void fmtAge(char* out, size_t n, uint32_t ms) {
+  uint32_t s = ms / 1000;
+  if (s < 60) snprintf(out, n, "%lu s", (unsigned long)s);
+  else if (s < 3600) snprintf(out, n, "%lu min %lu s", (unsigned long)(s / 60), (unsigned long)(s % 60));
+  else snprintf(out, n, "%lu h %lu min", (unsigned long)(s / 3600), (unsigned long)((s / 60) % 60));
+}
+
+static void drawInfo() {
+  const int cols = 52, w = cols * CELL_W, fh = menuFontH, lh = fh + 2;
+  const int lines = 8, h = (lines + 2) * lh + 16;
+  int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
+  int ty = ovFrame(x, y, w, h, "Session information");
+  char b[cols + 1], t[24];
+  uint32_t now = millis();
+  // each line at most 50 characters so it stays inside the window
+  canvas.setPenColor(Color::BrightCyan);
+  snprintf(b, sizeof b, "Host      : %.38s", cfgHost);                      canvas.drawText(x + 8, ty + 0 * lh, b);
+  String ip = client.connected() ? client.remoteIP().toString() : String("-");
+  snprintf(b, sizeof b, "Address   : %s  port %u", ip.c_str(), (unsigned)cfgPort); canvas.drawText(x + 8, ty + 1 * lh, b);
+  // This build has no TLS: WiFiClient is plain TCP.
+  canvas.setPenColor(Color::BrightRed);
+  snprintf(b, sizeof b, "Security  : plain TCP - not encrypted (no TLS)");  canvas.drawText(x + 8, ty + 2 * lh, b);
+  canvas.setPenColor(Color::White);
+  snprintf(b, sizeof b, "Sent      : %lu bytes", (unsigned long)netTx);     canvas.drawText(x + 8, ty + 3 * lh, b);
+  snprintf(b, sizeof b, "Received  : %lu bytes", (unsigned long)netRx);     canvas.drawText(x + 8, ty + 4 * lh, b);
+  if (netLastRxAt) { fmtAge(t, sizeof t, now - netLastRxAt); snprintf(b, sizeof b, "Last byte : %s ago", t); }
+  else snprintf(b, sizeof b, "Last byte : none received yet");
+  canvas.drawText(x + 8, ty + 5 * lh, b);
+  fmtAge(t, sizeof t, now - netConnAt);
+  snprintf(b, sizeof b, "Connected : %s  (%s)", t, termType());              canvas.drawText(x + 8, ty + 6 * lh, b);
+  canvas.setPenColor(Color::BrightGreen);
+  canvas.drawText(x + 8, ty + 7 * lh + 4, "Alt+F11 or any key: close");
+}
+
+// ---- RPN calculator (HP style: stack X, Y, Z, T) ----
+static double  rpn[4];                 // [0]=X [1]=Y [2]=Z [3]=T
+static char    rpnEntry[20];           // digits being typed into X
+static int     rpnLen = 0;
+static bool    rpnEntering = false;    // X is being typed
+static bool    rpnLift = false;        // next number pushes the stack (after an operation)
+static bool    rpnError = false;
+static int     rpnBtn = -1;            // button to show pressed
+
+// Buttons, row by row (5 per row); 'k' is the key that triggers each one.
+struct CalcBtn { const char* label; char k; };
+static const CalcBtn CALC_BTN[25] = {
+  {"C",'c'},{"CHS",'n'},{"SWAP",'s'},{"SQRT",'q'},{"/",'/'},
+  {"7",'7'},{"8",'8'},{"9",'9'},{"y^x",'^'},{"*",'*'},
+  {"4",'4'},{"5",'5'},{"6",'6'},{"1/x",'i'},{"-",'-'},
+  {"1",'1'},{"2",'2'},{"3",'3'},{"DROP",'d'},{"+",'+'},
+  {"0",'0'},{".",'.'},{"BKSP",'\b'},{"ENTER",'\r'},{"",0},   // ENTER spans the last two
+};
+
+static void rpnEndEntry() {            // finish typing: the text becomes X
+  if (rpnEntering) { rpn[0] = atof(rpnEntry); rpnEntering = false; }
+}
+static void rpnPush() { rpn[3] = rpn[2]; rpn[2] = rpn[1]; rpn[1] = rpn[0]; }
+static void rpnDrop() { rpn[1] = rpn[2]; rpn[2] = rpn[3]; }   // T is duplicated, as on an HP
+
+// Binary operation on Y and X: result in X, stack drops.
+static void rpnBinary(char op) {
+  rpnEndEntry();
+  double y = rpn[1], x = rpn[0], r;
+  switch (op) {
+    case '+': r = y + x; break;
+    case '-': r = y - x; break;
+    case '*': r = y * x; break;
+    case '/': if (x == 0) { rpnError = true; return; } r = y / x; break;
+    default:  r = pow(y, x); if (isnan(r) || isinf(r)) { rpnError = true; return; } break;
+  }
+  rpnDrop(); rpn[0] = r; rpnLift = true;
+}
+
+static void calcKey(char c) {
+  rpnError = false;
+  if ((c >= '0' && c <= '9') || c == '.') {
+    if (!rpnEntering) {
+      if (rpnLift) rpnPush();          // after an operation the result moves up
+      rpnLen = 0; rpnEntering = true; rpnLift = false;
+    }
+    if (c == '.' && strchr(rpnEntry, '.') && rpnLen) return;   // one decimal point
+    if (rpnLen < (int)sizeof rpnEntry - 1) { rpnEntry[rpnLen++] = c; rpnEntry[rpnLen] = 0; }
+    rpn[0] = atof(rpnEntry);
+    return;
+  }
+  switch (c) {
+    case '\r': rpnEndEntry(); rpnPush(); rpnLift = false; break;   // ENTER copies X into Y
+    case '+': case '-': case '*': case '/': case '^': rpnBinary(c); break;
+    case 'n':                                                       // change sign
+      if (rpnEntering) {
+        if (rpnEntry[0] == '-') memmove(rpnEntry, rpnEntry + 1, rpnLen--);
+        else if (rpnLen < (int)sizeof rpnEntry - 1) { memmove(rpnEntry + 1, rpnEntry, rpnLen + 1); rpnEntry[0] = '-'; rpnLen++; }
+        rpn[0] = atof(rpnEntry);
+      } else rpn[0] = -rpn[0];
+      break;
+    case 'q': rpnEndEntry(); if (rpn[0] < 0) rpnError = true; else { rpn[0] = sqrt(rpn[0]); rpnLift = true; } break;
+    case 'i': rpnEndEntry(); if (rpn[0] == 0) rpnError = true; else { rpn[0] = 1.0 / rpn[0]; rpnLift = true; } break;
+    case 's': { rpnEndEntry(); double t = rpn[0]; rpn[0] = rpn[1]; rpn[1] = t; rpnLift = true; break; }
+    case 'd': rpnEndEntry(); rpn[0] = rpn[1]; rpnDrop(); rpnLift = true; break;
+    case '\b':                                                      // delete a digit, or clear X
+      if (rpnEntering && rpnLen > 0) { rpnEntry[--rpnLen] = 0; rpn[0] = atof(rpnEntry); }
+      else { rpn[0] = 0; rpnEntering = false; rpnLift = false; }
+      break;
+    case 'c': rpn[0] = rpn[1] = rpn[2] = rpn[3] = 0; rpnEntering = false; rpnLift = false; break;
+  }
+}
+
+static void drawCalc() {
+  const int w = 40 * CELL_W, fh = menuFontH, lh = fh + 2;
+  const int bw = (w - 16) / 5, bh = fh + 10;
+  const int h = (fh + 8) + 4 * lh + 12 + 5 * (bh + 4) + lh + 12;
+  int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
+  int ty = ovFrame(x, y, w, h, "RPN calculator");
+  char b[48], num[32];
+  // Display: T, Z, Y, X registers, numbers right-aligned
+  static const char* reg[4] = {"T:", "Z:", "Y:", "X:"};
+  for (int r = 0; r < 4; r++) {
+    int idx = 3 - r;
+    if (idx == 0 && rpnError) snprintf(num, sizeof num, "Error");
+    else if (idx == 0 && rpnEntering) snprintf(num, sizeof num, "%s_", rpnEntry);
+    else snprintf(num, sizeof num, "%.10g", rpn[idx]);
+    snprintf(b, sizeof b, "%s%34s", reg[r], num);
+    canvas.setPenColor(idx == 0 ? (rpnError ? Color::BrightRed : Color::BrightWhite) : Color::White);
+    canvas.drawText(x + 8, ty + r * lh, b);
+  }
+  int by = ty + 4 * lh + 8;
+  canvas.setPenColor(Color::Blue);
+  canvas.drawLine(x + 6, by - 4, x + w - 7, by - 4);
+  // Keypad
+  for (int i = 0; i < 25; i++) {
+    if (!CALC_BTN[i].label[0]) continue;
+    int col = i % 5, row = i / 5;
+    int bx = x + 8 + col * bw, byy = by + row * (bh + 4);
+    int bww = (i == 23) ? 2 * bw - 4 : bw - 4;       // ENTER is two buttons wide
+    bool pressed = (i == rpnBtn);
+    bool op = (col == 4) || i == 23;
+    canvas.setBrushColor(pressed ? Color::White : Color::Black);
+    canvas.fillRectangle(bx, byy, bx + bww - 1, byy + bh - 1);
+    canvas.setPenColor(op ? Color::BrightCyan : Color::White);
+    canvas.drawRectangle(bx, byy, bx + bww - 1, byy + bh - 1);
+    canvas.setPenColor(pressed ? Color::Black : (op ? Color::BrightCyan : Color::BrightWhite));
+    canvas.drawText(bx + (bww - (int)strlen(CALC_BTN[i].label) * CELL_W) / 2, byy + 5, CALC_BTN[i].label);
+  }
+  canvas.setBrushColor(Color::Black);
+  canvas.setPenColor(Color::BrightGreen);
+  canvas.drawText(x + 8, by + 5 * (bh + 4) + 2, "C N S Q I D = keys above    Esc: close");
+}
+
+static void openOverlay(uint8_t which) {
+  overlay = which;
+  canvas.selectFont(menuFont);          // pop-ups use the larger menu font
+  ovDirty = true;
+  if (which == OV_CALC) rpnBtn = -1;
+}
+
+static void closeOverlay() {
+  overlay = OV_NONE;
+  applyFont(false);                     // back to the terminal font and row layout
+  canvas.setBrushColor(Color::Black); canvas.clear();
+  invalidateRows(); markAll();          // repaint the 3270 screen from the buffer
+}
+
+static void overlayKey(const VirtualKeyItem& k) {
+  if (overlay == OV_INFO) { closeOverlay(); return; }   // any key closes the info window
+  if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
+  char c = 0;
+  if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) c = '\r';
+  else if (k.vk == VK_BACKSPACE || k.vk == VK_DELETE) c = '\b';
+  else if (k.ASCII >= 0x20 && k.ASCII < 0x7F) c = tolower(k.ASCII);
+  if (!c) return;
+  rpnBtn = -1;
+  for (int i = 0; i < 25; i++) if (CALC_BTN[i].k == c) { rpnBtn = i; break; }
+  if (rpnBtn < 0) return;               // not a calculator key
+  calcKey(c);
+  startKeyClick();
+  ovDirty = true;
+}
+
+static void overlayTick() {
+  uint32_t now = millis();
+  // the info window shows live counters: refresh once a second
+  if (overlay == OV_INFO && now - ovLastDraw > 1000) ovDirty = true;
+  if (!ovDirty) return;
+  ovDirty = false; ovLastDraw = now;
+  if (overlay == OV_INFO) drawInfo(); else drawCalc();
+}
+
 void loop() {
   alarmService();
   VirtualKeyItem item;
@@ -4381,6 +4662,12 @@ void loop() {
   }
 
   hostService();
+  if (menuMode) return;                 // hostService opened the menu (e.g. session ended)
+
+  if (overlay != OV_NONE) {             // keep the session running; draw only the pop-up
+    overlayTick();
+    return;
+  }
 
   static uint32_t lastBlink = 0;
   if (millis() - lastBlink > 530) {
