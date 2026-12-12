@@ -5889,6 +5889,14 @@ static void admSettings() {
 
 static int admPct(const char* v) { int n = atoi(v); return n < 0 ? 0 : n > 100 ? 100 : n; }
 
+// True while the setup menu is editing or deleting a saved host: the admin
+// shell must not change the list then (the menu holds an index into it).
+static bool menuEditingHosts() {
+  if (!menuMode) return false;
+  if (mstate == M_DELCONF || delMode) return true;
+  return mstate == M_TEXT && (ttarget == TG_CNAME || ttarget == TG_CHOST || ttarget == TG_CPORT);
+}
+
 static void admExec(char* line) {
   admOutLen = 0; admOut[0] = 0;
   char* argv[5]; int argc = 0;
@@ -5912,6 +5920,9 @@ static void admExec(char* line) {
   else if (!strcmp(c, "hosts")) {
     if (!connCount) ao("no saved hosts\n");
     for (int i = 0; i < connCount; i++) ao("%2d  %-20s %s:%u\n", i + 1, saved[i].name, saved[i].host, (unsigned)saved[i].port);
+  }
+  else if ((!strcmp(c, "addhost") || !strcmp(c, "delhost")) && menuEditingHosts()) {
+    ao("the host list is being edited on the terminal - try again later\n");
   }
   else if (!strcmp(c, "addhost")) {
     int port = argc >= 4 ? atoi(argv[3]) : 3270;
@@ -5947,6 +5958,7 @@ static void admExec(char* line) {
     if (!strcmp(k, "rows") && (atoi(v) == 24 || atoi(v) == 32 || atoi(v) == 43)) {
       cfgRows = atoi(v); prefs.putUChar("rows", (uint8_t)cfgRows); ao("rows %d (next connection)\n", cfgRows);
     } else if (!strcmp(k, "font") && atoi(v) >= 1 && atoi(v) <= 3) {
+      if (overlay != OV_NONE) closeOverlay();   // pop-ups are drawn for the old layout
       cfgFont = atoi(v) == 3 ? 0 : atoi(v);
       prefs.putUChar("termfont", cfgFont);
       layoutFonts();
@@ -5964,6 +5976,7 @@ static void admExec(char* line) {
       int a = !strcmp(v, "4:3") ? 0 : !strcmp(v, "16:10") ? 1 : !strcmp(v, "16:9") ? 2 : -1;
       if (a < 0) ao("use 4:3, 16:10 or 16:9\n");
       else {
+        if (overlay != OV_NONE) closeOverlay();   // the mode change clears the screen
         aspectPending = false; cfgAspect = a; prefs.putUChar("aspect", cfgAspect);
         setAspectMode(cfgAspect);
         if (menuMode) menuDirty = true;
@@ -6128,7 +6141,13 @@ static void admTask(void*) {
   int fl = fcntl(fd, F_GETFL, 0); fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);   // libssh wants a blocking socket
   if (!b || !s || !(hk = admHostKey())) goto end;
   if (ssh_bind_options_set(b, SSH_BIND_OPTIONS_IMPORT_KEY, hk) != SSH_OK) { ssh_key_free(hk); goto end; }   // the bind now owns hk
-  if (ssh_bind_accept_fd(b, s, fd) != SSH_OK) goto end;
+  if (ssh_bind_accept_fd(b, s, fd) != SSH_OK) {
+    // It can fail after the session took the socket; then ssh_free closes
+    // it. Closing it here as well could close a socket lwIP has already
+    // handed out again (for example the 3270 connection).
+    if (ssh_get_fd(s) == fd) fdOwned = false;
+    goto end;
+  }
   fdOwned = false;
   { long timeout = 120; ssh_options_set(s, SSH_OPTIONS_TIMEOUT, &timeout); }   // no hanging logins
   if (ssh_handle_key_exchange(s) != SSH_OK) goto end;
