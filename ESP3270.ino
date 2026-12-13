@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.4 (Build68)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.5 (Build69)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.0.4"
+#define ESP3270_VERSION "3.0.5"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -3828,8 +3828,8 @@ static int      pwSel = PW_PASS;       // unlock window
 static bool     pwShow = false;
 static char     pwTry[64] = "", pwErr[61] = "";
 static uint32_t pwWaitUntil = 0;       // after a wrong password keys are ignored until then
-// Settings stay unlocked until the menu closes, so changing several of them
-// asks only once. The key that asked is kept and run again once unlocked.
+// The password is asked once per boot: once typed, settings stay unlocked
+// until the board restarts. The key that asked is kept and run again.
 static bool     cfgUnlocked = false;
 static VirtualKeyItem gateKey;
 static bool     gateHave = false;
@@ -4214,7 +4214,6 @@ static void openWifiMenu() {
 
 static void closeMenu() {
   menuMode = false;
-  cfgUnlocked = false;                  // settings lock again until the password is typed
   gateHave = false;
   mmsg[0] = 0;
   applyFont(false);
@@ -5067,7 +5066,7 @@ static void menuKey(const VirtualKeyItem& k) {
       if (csel >= total) csel = total - 1;
       if (k.vk == VK_ESCAPE || hot) { if (sessionUp) closeMenu(); return; }
       // With an admin password set, a key that would change a setting first
-      // asks for the password (once per menu visit), then runs.
+      // asks for the password (once per boot), then runs.
       if (cfgLocked() && cfgKey(csel - connCount, k.ASCII, enter, k.vk == VK_LEFT || k.vk == VK_RIGHT, k.vk == VK_DELETE)) {
         askUnlock(k);
         return;
@@ -5478,7 +5477,7 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.0.4 build 68 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.0.5 build 69 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
