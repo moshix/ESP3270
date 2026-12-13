@@ -1,5 +1,5 @@
 ESP3270
-USER GUIDE  •  Version 3.1.1 / Build 71  •  by Moshix
+USER GUIDE  •  Version 3.1.2 / Build 72  •  by Moshix
 A standalone Wi-Fi TN3270 terminal for Hercules, MVS-TK5 and other TN3270 hosts, using a VGA display and PS/2 keyboard.
 1. Hardware and installation
 TTGO VGA32 v1.2 or v1.4 (both tested), VGA monitor, PS/2 keyboard in port 0; optional speaker or headphones on the audio jack. PSRAM is not required.
@@ -32,7 +32,7 @@ Alt+F9 / F10 / F11	Ping / RPN calculator / session info
 Alt+F1	Drone Picket: a small original shooter game (Left/Right, Space fires, P pauses, Esc quits); sessions keep running
 Alt+F2	AID keypad: choose any AID key with the arrows, Enter sends it
 Alt+F3	Cursor: green block or underscore, blinking or steady; small dots in empty input-field positions (SPACEBAR changes; locked while the admin password is not yet typed)
-AID key mapping	Setup and Utility: choose which AID each F-key, PgUp/PgDn, Alt+1-3, Esc and right Ctrl sends (SPACEBAR next AID, Backspace previous, D default, R reset all)
+AID key mapping	Setup and Utility: choose which AID each F-key, PgUp/PgDn, Alt+1-3, Esc and right Ctrl sends (all keys on one screen in two columns; Up/Down within a column, Left/Right between columns; SPACEBAR next AID, Backspace previous, D default, R reset all; a changed key shows in yellow)
 TLS	Per saved host ("Use TLS"). The host certificate is remembered on the first connection; a changed certificate is refused until the host is edited and "New cert" ticked
 SSH admin server	Set a password with Set password in Setup and Utility (a window: type it twice; both empty removes it), then: ssh admin@<board IP> (type help)
 Admin password	When an admin password is set, changing any setting (adding, editing or deleting hosts; WiFi; any Customization choice; the password; AID key mapping; Alt+F3) first asks for it. It is asked once per boot: once typed, settings stay unlocked until the board restarts

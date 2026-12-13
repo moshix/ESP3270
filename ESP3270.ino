@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.1 (Build71)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.2 (Build72)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.1.1"
+#define ESP3270_VERSION "3.1.2"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -3839,6 +3839,41 @@ static int czStep(int item, int dir) {
   return item;
 }
 
+// AID key mapping screen: all 33 keys on one screen, in two columns.
+// Left: F1-F12 on rows 5-16, then the other keys (PgUp ... Right Ctrl) on
+// rows 19-27. Right: Shift+F1-F12 on rows 5-16. Key i is the index into
+// AK_NAME / keyAid (0-11 F-keys, 12-23 Shift+F-keys, 24-32 the others).
+constexpr int AKM_KEYS = 33;
+static int akCol(int i) { return (i >= 12 && i < 24) ? 1 : 0; }
+static int akRow(int i) { return i < 12 ? 5 + i : i < 24 ? 5 + (i - 12) : 19 + (i - 24); }
+
+// Cursor move from key i. dy = -1 / +1: the key above / below in the same
+// column, wrapping from the bottom to the top. dx != 0: the other column,
+// on the key whose row is nearest to the current one.
+static int akMove(int i, int dx, int dy) {
+  int col = akCol(i), row = akRow(i), best = i;
+  if (dx) {
+    int bestD = 1000;
+    for (int k = 0; k < AKM_KEYS; k++) {
+      if (akCol(k) == col) continue;
+      int d = akRow(k) - row; if (d < 0) d = -d;
+      if (d < bestD) { bestD = d; best = k; }
+    }
+    return best;
+  }
+  if (!dy) return i;
+  // Nearest key in the same column in direction dy; none: wrap to the far end.
+  int wrap = i, wrapRow = row;
+  bool found = false;
+  for (int k = 0; k < AKM_KEYS; k++) {
+    if (akCol(k) != col || k == i) continue;
+    int r = akRow(k);
+    if ((r - row) * dy > 0 && (!found || (r - akRow(best)) * dy < 0)) { best = k; found = true; }
+    if ((r - wrapRow) * dy < 0) { wrap = k; wrapRow = r; }   // farthest the other way
+  }
+  return found ? best : wrap;
+}
+
 // First entry (not a heading) of a page.
 static int czFirst(int page) {
   for (int i = 0; i < CZ_COUNT; i++) if (CZ[i].page == page && CZ[i].n) return i;
@@ -4896,22 +4931,36 @@ static void drawMenu() {
       break;
     }
     case M_AIDMAP: {
-      mframe("AID Key Mapping", nullptr, "Move cursor to a key, press SPACEBAR for the next AID it sends.",
+      mframe("AID Key Mapping", nullptr, "Move cursor to a key, then press SPACEBAR for the next AID.",
              "F3=Exit  Bksp=Previous AID  D=Default  R=Reset all");
-      static int ascroll = 0;              // first key shown; the list is longer than the screen
-      const int top = 4, vis = MROW_MSG - 1 - top;
-      if (asel < ascroll) ascroll = asel;
-      if (asel >= ascroll + vis) ascroll = asel - vis + 1;
-      for (int i = ascroll; i < AK_COUNT && i < ascroll + vis; i++) {
-        // Key name green, its AID white (yellow on the selected key), "changed" turquoise
+      // Two columns, no scrolling (layout in akCol / akRow). Left column:
+      // label at 4, AID at 19; right column: label at 42, AID at 57. Each
+      // label has a green dotted leader; the AID is white, yellow when it
+      // differs from the factory mapping, black on white under the cursor.
+      static_assert(AKM_KEYS == AK_COUNT, "AID map layout must cover every key");
+      // One row at a time (a whole screen of MRowB would be ~4.6 KB of stack).
+      for (int row = 4; row < MROW_MSG; row++) {
         MRowB r;
-        bool sel = (i == asel);
-        snprintf(b, sizeof b, "%-12s", AK_NAME[i]);
-        r.put(4, b, Color::Green);
-        snprintf(b, sizeof b, "%-6s", keyAid[i] ? AIDC_NAME[keyAid[i]] : "-");
-        r.put(20, b, sel ? Color::Black : Color::BrightWhite, sel ? Color::BrightWhite : Color::Black);
-        if (keyAid[i] != aidDefault(i)) r.put(29, "(changed)", Color::Cyan);
-        mlineA(top + i - ascroll, r);
+        if (row == 4)  { r.put(4, "Function keys", Color::Blue); r.put(42, "Shift + function keys", Color::Blue); }
+        if (row == 18) { r.put(4, "Other keys", Color::Blue); r.put(42, "Legend", Color::Blue); }
+        for (int i = 0; i < AK_COUNT; i++) {
+          if (akRow(i) != row) continue;
+          int x = akCol(i) ? 42 : 4;
+          r.put(x, AK_NAME[i], Color::Green);
+          for (int d = x + (int)strlen(AK_NAME[i]) + 1; d < x + 14; d++) if (d & 1) r.put(d, ".", Color::Green);
+          bool sel = (i == asel), changed = (keyAid[i] != aidDefault(i));
+          snprintf(b, sizeof b, "%-5s", keyAid[i] ? AIDC_NAME[keyAid[i]] : "-");
+          r.put(x + 15, b, sel ? Color::Black : changed ? Color::Yellow : Color::BrightWhite,
+                sel ? Color::BrightWhite : Color::Black);
+        }
+        // Legend in the free space under the right column (columns 42..73)
+        if (row == 19) { r.put(42, "PF7", Color::BrightWhite); r.put(48, "factory setting", Color::Green); }
+        if (row == 20) { r.put(42, "PF7", Color::Yellow);      r.put(48, "changed by you", Color::Green); }
+        if (row == 22) r.put(42, "AIDs", Color::Blue);
+        if (row == 23) r.put(42, "-  ENTER  CLEAR  PA1-PA3", Color::BrightWhite);
+        if (row == 24) r.put(42, "PF1 ... PF24", Color::BrightWhite);
+        if (row == 25) r.put(42, "(- = the key sends nothing)", Color::Green);
+        mlineA(row, r);
       }
       break;
     }
@@ -5321,10 +5370,10 @@ static void menuKey(const VirtualKeyItem& k) {
 
     case M_AIDMAP:                     // AID key mapping: changes are saved at once
       if (f3 || hot) mstate = M_SETUP;
-      else if (k.vk == VK_UP) asel = (asel + AK_COUNT - 1) % AK_COUNT;
-      else if (k.vk == VK_DOWN) asel = (asel + 1) % AK_COUNT;
-      else if (k.vk == VK_PAGEUP) asel = max(0, asel - 10);
-      else if (k.vk == VK_PAGEDOWN) asel = min(AK_COUNT - 1, asel + 10);
+      else if (k.vk == VK_UP)    asel = akMove(asel, 0, -1);   // two columns: see akMove
+      else if (k.vk == VK_DOWN || k.vk == VK_TAB) asel = akMove(asel, 0, 1);
+      else if (k.vk == VK_LEFT || k.vk == VK_RIGHT) asel = akMove(asel, 1, 0);
+      else if (k.vk == VK_HOME)  asel = 0;
       else if (k.ASCII == ' ' || enter || k.vk == VK_BACKSPACE) {   // next AID; Backspace: previous
         keyAid[asel] = (keyAid[asel] + (k.vk == VK_BACKSPACE ? AIDC_COUNT - 1 : 1)) % AIDC_COUNT;
         saveKeymap();
@@ -5589,7 +5638,7 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.1.1 build 71 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.1.2 build 72 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();

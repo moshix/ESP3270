@@ -73,6 +73,27 @@ int main() {
   CHECK(czStep(CZ_ALARM, -1) == CZ_ALARM);                // page 1 does not go back to page 0
   CHECK(czStep(CZ_CLICKMS, 1) == CZ_CLICKMS);
 
+  // AID key mapping: two columns, every key on its own place, no scrolling
+  for (int i = 0; i < AKM_KEYS; i++) {
+    CHECK(akRow(i) >= 5 && akRow(i) <= 27);
+    for (int j = 0; j < i; j++) CHECK(!(akCol(i) == akCol(j) && akRow(i) == akRow(j)));
+  }
+  CHECK(akMove(0, 0, 1) == 1);                            // F1 down: F2
+  CHECK(akMove(11, 0, 1) == 24);                          // F12 down: PgUp (over the heading)
+  CHECK(akMove(32, 0, 1) == 0);                           // Right Ctrl down: wraps to F1
+  CHECK(akMove(0, 0, -1) == 32);                          // F1 up: wraps to Right Ctrl
+  CHECK(akMove(24, 0, -1) == 11);                         // PgUp up: F12
+  CHECK(akMove(23, 0, 1) == 12);                          // Shift+F12 down: wraps to Shift+F1
+  CHECK(akMove(12, 0, -1) == 23);
+  CHECK(akMove(3, 1, 0) == 15);                           // F4 right: Shift+F4
+  CHECK(akMove(15, -1, 0) == 3);                          // and back
+  CHECK(akMove(30, 1, 0) == 23);                          // Alt+3 right: nearest is Shift+F12
+  for (int i = 0; i < AKM_KEYS; i++) {                    // a full lap down visits every key of the column
+    int n = 0, k = i;
+    do { k = akMove(k, 0, 1); n++; } while (k != i && n < 100);
+    CHECK(n == (akCol(i) ? 12 : 21));
+  }
+
   // Customization layout: every entry fits inside column 78, choices do
   // not touch each other, labels end before their dots, rows are free.
   for (int i = 0; i < CZ_COUNT; i++) {
