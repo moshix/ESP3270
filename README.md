@@ -1,5 +1,5 @@
 ESP3270
-USER GUIDE  •  Version 3.1.0 / Build 70  •  by Moshix
+USER GUIDE  •  Version 3.1.1 / Build 71  •  by Moshix
 A standalone Wi-Fi TN3270 terminal for Hercules, MVS-TK5 and other TN3270 hosts, using a VGA display and PS/2 keyboard.
 1. Hardware and installation
 TTGO VGA32 v1.2 or v1.4 (both tested), VGA monitor, PS/2 keyboard in port 0; optional speaker or headphones on the audio jack. PSRAM is not required.
@@ -10,7 +10,7 @@ After the boot screen the board shows Connect to a Host: the saved hosts, the la
 All other settings are in Setup and Utility: press Alt+F12 (or Ctrl+Alt+W) at any time. It is laid out like the IBM 3483 setup: move the cursor to a selection and press ENTER; F3 exits (back to the session, or to the host list). Its items: Setup display, Setup sound, Setup WiFi, Set password, AID key mapping, Keyboard map, Help, Connect to a host, and with a session Resume session and Disconnect session.
 Setup display and Setup sound are the two pages of Customization (F8 forward, F7 backward). Each setting shows its choices in a row, the current one in yellow. Up/Down and Left/Right only move the cursor; SPACEBAR selects the choice under it, which is saved at once.
 3. Display and fonts
-640 × 480 VGA at 60 Hz, eight colours, 80 columns and 24, 32 (default) or 43 rows. Setup display (Customization page 1): Screen rows x columns (applies from the next connection), Terminal font (IBM 3483 default, IBM 3472, FabGL), Display aspect (4:3, 16:10, 16:9; a wide mode is kept only when confirmed with Y within 12 s), Cursor shape and blinking, and dots in empty input-field places. IBM ROM-derived glyphs are adapted to eight-pixel cells; height is automatic. Menus retain FabGL.
+640 × 480 VGA at 60 Hz (the monitor's own aspect; there is no aspect setting), eight colours, 80 columns and 24, 32 (default) or 43 rows. Setup display (Customization page 1): Screen rows x columns (applies from the next connection), Terminal font (IBM 3483 default, IBM 3472, FabGL), Cursor shape and blinking, and dots in empty input-field places. IBM ROM-derived glyphs are adapted to eight-pixel cells; height is automatic. Menus retain FabGL.
 Supports reverse video, underlining, aligned input cursor and single-character fields; non-display fields hide text and underlining. Status line shows lock, insert mode, connection, cursor position and errors. Blinking text is not supported.
 
 4. Sound settings

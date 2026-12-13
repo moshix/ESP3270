@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.0 (Build70)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.1 (Build71)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.1.0"
+#define ESP3270_VERSION "3.1.1"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -161,59 +161,12 @@ static const uint16_t HOST_PORT = 3270;             // Hercules CNSLPORT
 class TN3270VGA8Controller : public fabgl::VGA8Controller {
 public:
   void rebuildColorLookup() { updateRGB2PaletteLUT(); }
-
-  // Change the video timing (display aspect) but keep the frame buffer.
-  // setResolution() normally frees the frame buffer and allocates it again,
-  // and FabGL then leaves 40 KB of the largest free block unused for each
-  // piece it takes. At boot that does not matter, but once WiFi, TLS and SSH
-  // hold RAM the new buffer comes back ~100 lines short: the picture shrinks
-  // to a letterbox in the middle of the screen and 4:3 no longer looks 4:3.
-  // All aspect modes are 640x480 inside, so the old buffer fits as it is.
-  void retime(const char* modeline, int w, int h) {
-    m_keepFrame = true;
-    setResolution(modeline, w, h);
-    m_keepFrame = false;
-  }
-
-private:
-  bool m_keepFrame = false;   // inside retime(): free/allocate nothing
-  int  m_keptH = 0;           // lines in the kept frame buffer
-
-  // FabGL's own VGAPalettedController versions of these two are private, so
-  // the normal path repeats what they do (FabGL 1.0.9): the frame buffer
-  // (VGA8: 3 bytes per 8 pixels) plus VGA8_LinesCount DMA line buffers.
-  void freeViewPort() override {
-    if (m_keepFrame && m_viewPort) { m_keptH = m_viewPortHeight; return; }
-    fabgl::VGABaseController::freeViewPort();
-    for (int i = 0; i < VGA8_LinesCount; ++i) { heap_caps_free((void*)m_lines[i]); m_lines[i] = nullptr; }
-  }
-  void allocateViewPort() override {
-    // Still holding the old buffer (freeViewPort skipped it): reuse it, and
-    // say how many lines it really has (setResolution set the request).
-    if (m_keepFrame && m_viewPort && m_keptH > 0) { m_viewPortHeight = m_keptH; return; }
-    fabgl::VGABaseController::allocateViewPort(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL, m_viewPortWidth / 8 * 3);
-    for (int i = 0; i < VGA8_LinesCount; ++i) m_lines[i] = (uint8_t*)heap_caps_malloc(m_viewPortWidth, MALLOC_CAP_DMA);
-  }
 };
 #define VGA_CTRL TN3270VGA8Controller
 // Video timing: standard 640x480@60 Hz (what a 4:3 monitor is calibrated for). The frame
 // buffer is only VGA_VIEW_W x VGA_VIEW_H, so RAM use is the same as before; the rest of
 // the 480 lines is black. (Old mode, which 4:3 monitors may crop: VGA_640x400_70Hz.)
 #define VGA_MODE   VGA_640x480_60Hz
-// Display aspect (setup menu). The frame buffer is always 640x480; on a wide
-// monitor that stretches every picture to full width, a wider video signal
-// with the 640x480 image centred in it keeps the text in 4:3 proportions,
-// with black bands left and right.
-//   4:3   640x480@60  - fills the screen (standard)
-//   16:10 768x480@75  - CVT timing; image is 83% of the width (60 Hz would be
-//                       29.95 kHz, below many monitors' 30 kHz minimum)
-//   16:9  848x480@60  - VESA DMT mode; image is 75% of the width
-static const char* const ASPECT_MODE[3] = {
-  VGA_640x480_60Hz,
-  "\"768x480@75Hz\" 36.75 768 800 872 976 480 483 489 504 -HSync +VSync",
-  "\"848x480@60Hz\" 33.75 848 864 976 1088 480 486 494 517 +HSync +VSync",
-};
-static const char* const ASPECT_NAME[3] = {"4:3 (standard)", "16:10 (narrowed)", "16:9 (narrowed)"};
 #define VGA_VIEW_W 640
 #define VGA_VIEW_H 480   // requested frame buffer height (full screen); setup() reads back what FabGL really gave us
 #define VGA_Y0     vgaY0 // top margin (computed in setup so the screen is centred in the real viewport)
@@ -428,6 +381,49 @@ static const char* connStatus = "OFFLINE";
 
 // Runtime configuration (loaded from flash, editable in the setup menu)
 Preferences prefs;
+
+// ---- DEBUG-CONNECT: temporary connection log (remove when solved) ----
+// Every DBGLOG line goes to Serial and into a 2 KB log kept in flash (NVS
+// namespace "dbg"), so it survives unplugging the board: at each boot the
+// saved log is printed to Serial first ("DBG saved log"). New lines are
+// added at the end; when the log is full the oldest lines are dropped.
+// Set DBG_CONNECT to 0 to compile all of it out.
+#define DBG_CONNECT 1
+#if DBG_CONNECT
+static char dbgBuf[2048];
+static int  dbgLen = 0;
+static void dbgSave() { Preferences p; p.begin("dbg", false); p.putBytes("log", dbgBuf, dbgLen); p.end(); }
+static void dbgLoad() {
+  Preferences p; p.begin("dbg", true);
+  size_t n = p.isKey("log") ? p.getBytes("log", dbgBuf, sizeof dbgBuf - 1) : 0;
+  p.end();
+  dbgLen = (int)n; dbgBuf[dbgLen] = 0;
+}
+static void dbgLog(const char* fmt, ...) {
+  char line[200];
+  int h = snprintf(line, sizeof line, "%8lu ", (unsigned long)millis());   // ms since boot
+  va_list ap; va_start(ap, fmt);
+  vsnprintf(line + h, sizeof line - h - 1, fmt, ap);
+  va_end(ap);
+  strlcat(line, "\n", sizeof line);
+  Serial.print("DBG "); Serial.print(line);
+  int n = strlen(line);
+  int room = (int)sizeof dbgBuf - 1;
+  if (dbgLen + n > room) {               // full: drop whole lines from the start
+    int cut = dbgLen + n - room;
+    while (cut < dbgLen && dbgBuf[cut - 1] != '\n') cut++;
+    memmove(dbgBuf, dbgBuf + cut, dbgLen - cut);
+    dbgLen -= cut;
+  }
+  memcpy(dbgBuf + dbgLen, line, n);
+  dbgLen += n; dbgBuf[dbgLen] = 0;
+  dbgSave();
+}
+#define DBGLOG(...) dbgLog(__VA_ARGS__)
+#define DBGHEAP() (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#else
+#define DBGLOG(...) do {} while (0)
+#endif
 static char     cfgSsid[33] = "", cfgPass[65] = "", cfgHost[64] = "";
 static uint16_t cfgPort = 3270;
 static uint32_t netLastTry = 0;
@@ -454,7 +450,6 @@ static bool     menuMode = false, menuDirty = false;
 static void openMenu();
 static void openSetup();
 static void menuKey(const VirtualKeyItem& k);
-static void revertAspect();
 
 // Translation tables
 static uint8_t E2A[256], A2E[256];
@@ -2710,28 +2705,6 @@ static void applyPalette() {
   display.setPaletteItem(3, RGB888(85,  255, 255)); // turquoise
 }
 
-// Switch the video signal to another aspect, keeping the 640x480 image.
-static void setAspectMode(uint8_t a) {
-  display.retime(ASPECT_MODE[a], VGA_VIEW_W, VGA_VIEW_H);   // keeps the frame buffer
-  applyPalette();
-  // The frame buffer is kept, so the height normally stays what boot got.
-  // Lay the screens out for the height we really have, in case it changed.
-  int vh = display.getViewPortHeight();
-  if (vh != vpH) {
-    Serial.printf("display: viewport now %d lines (was %d)\n", vh, vpH);
-    vpH = vh;
-    usableH = (vh < USABLE_LINES) ? vh : USABLE_LINES;
-    layoutFonts();
-  }
-  // setResolution() resets the canvas drawing state: restore the text
-  // background fill (needed for reverse video and the green menu bar) and
-  // the font of whatever screen is showing.
-  canvas.setGlyphOptions(GlyphOptions().FillBackground(true));
-  if (menuMode) applyFont(true); else if (vtMode) applyVtFont(); else applyFont(false);
-  canvas.setBrushColor(Color::Black); canvas.clear();
-  Serial.printf("display: aspect %s\n", ASPECT_NAME[a]);
-}
-
 static void setScreenRows(int rows) {
   ROWS = rows; N = rows * COLS;
   clearBuffer(); cur = 0;
@@ -2749,19 +2722,13 @@ static uint16_t cfgKeyClickHz = 450;     // adjustable 100-2000 Hz; saved
 static uint8_t cfgKeyClickMs = 6;        // adjustable 2-20 ms; saved
 static uint8_t cfgKeyClickVolume = 100;  // 0-100 percent; saved
 static uint8_t cfgBellVolume = 100;      // 0-100 percent; saved
-static uint8_t cfgAspect = 0;            // display aspect, index into ASPECT_MODE; saved
 // 3270 cursor and input-field look (Alt+F3); saved
 static uint8_t cfgCurShape = 0;          // 0 green block, 1 green underscore
 static bool    cfgCurBlink = true;
 static bool    cfgFieldDots = false;     // mark empty input positions with small dots
-// A new aspect is tried first and kept only if confirmed with Y; otherwise it
-// reverts, so a monitor that can't show the mode never leaves a dark screen.
 static char admSalt[17] = "", admHash[65] = "";   // SSH admin password (hash); empty = server off
 static void admLoad();
 static void admSetPassword(const char* pw);
-static bool     aspectPending = false;
-static uint8_t  aspectPrev = 0;
-static uint32_t aspectDeadline = 0;
 static uint32_t flashUntil = 0;
 static volatile bool chimeActive = false;
 static bool flashOn = false;
@@ -3586,6 +3553,7 @@ static void render() {
 // ---------------------------------------------------------------------------
 static void onConnected() {
   Serial.println("net: host connected");
+  DBGLOG("onConnected: peer %s", client->remoteIP().toString().c_str());   // DEBUG-CONNECT
   netConnAt = millis(); netRx = 0; netProbed = false;
   netTx = 0; netLastRxAt = 0; netTxFailed = false;
   memset(locOn, 0, sizeof locOn); memset(remOn, 0, sizeof remOn);
@@ -3640,7 +3608,9 @@ static void loadConfig() {
   lastConn = prefs.getChar("last", -1);
   { int r = prefs.getUChar("rows", 32); cfgRows = (r == 24 || r == 32 || r == 43) ? r : 32; }   // default: 32 rows (IBM-3278-3-E)
   cfgFont = prefs.getUChar("termfont", 1); if (cfgFont > 2) cfgFont = 1;
-  cfgAspect = prefs.getUChar("aspect", 0); if (cfgAspect > 2) cfgAspect = 0;
+  // The display aspect setting is gone (always 640x480 at 60 Hz, the
+  // monitor's own aspect): forget a wide mode saved by an older version.
+  if (prefs.isKey("aspect")) prefs.remove("aspect");
   cfgCurShape = prefs.getUChar("curshape", 0) ? 1 : 0;
   cfgCurBlink = prefs.getBool("curblink", true);
   cfgFieldDots = prefs.getBool("fdots", false);
@@ -3826,19 +3796,18 @@ static bool hostKeyNeedsPw(char ascii, bool del, bool onHost) {
 // Customization pages: one entry per line. A heading (n = 0) is a blue
 // title over indented entries; the cursor never stops on it. Choices are
 // laid out from column CZ_COL, cw columns apart (at most 10 characters each).
-enum { CZ_ROWS, CZ_FONT, CZ_ASPECT, CZ_CURHEAD, CZ_CURSHAPE, CZ_CURBLINK, CZ_FLDHEAD, CZ_FLDDOTS,
+enum { CZ_ROWS, CZ_FONT, CZ_CURHEAD, CZ_CURSHAPE, CZ_CURBLINK, CZ_FLDHEAD, CZ_FLDDOTS,
        CZ_ALARM, CZ_BELLVOL, CZ_CLICK, CZ_CLICKVOL, CZ_CLICKHZ, CZ_CLICKMS, CZ_COUNT };
 constexpr int CZ_PAGES = 2, CZ_COL = 32;
 struct CzItem { int page, row, indent, n, cw; const char* label; const char* ch[5]; };
 static const CzItem CZ[CZ_COUNT] = {
   {0,  4, 0, 3, 11, "Screen rows x columns", {"24 x 80", "32 x 80", "43 x 80"}},
   {0,  6, 0, 3, 11, "Terminal font",         {"IBM 3483", "IBM 3472", "FabGL"}},
-  {0,  8, 0, 3, 11, "Display aspect",        {"4:3", "16:10", "16:9"}},
-  {0, 10, 0, 0, 0,  "Cursor",                {}},
-  {0, 11, 2, 2, 11, "Shape",                 {"Block", "Underscore"}},
-  {0, 12, 2, 2, 11, "Blinking",              {"Yes", "No"}},
-  {0, 14, 0, 0, 0,  "Input fields",          {}},
-  {0, 15, 2, 2, 11, "Dots in empty places",  {"Yes", "No"}},
+  {0,  8, 0, 0, 0,  "Cursor",                {}},
+  {0,  9, 2, 2, 11, "Shape",                 {"Block", "Underscore"}},
+  {0, 10, 2, 2, 11, "Blinking",              {"Yes", "No"}},
+  {0, 12, 0, 0, 0,  "Input fields",          {}},
+  {0, 13, 2, 2, 11, "Dots in empty places",  {"Yes", "No"}},
   {1,  4, 0, 2, 11, "Alarm",                 {"Bell", "Flash"}},
   {1,  6, 0, 5, 9,  "Bell volume",           {"0%", "25%", "50%", "75%", "100%"}},
   {1,  8, 0, 2, 11, "Key click",             {"Yes", "No"}},
@@ -4252,6 +4221,7 @@ static void startConnect() {
 static void pingStop();
 // The host list: shown after boot, when a session ends, and from Setup.
 static void openMenu() {
+  DBGLOG("openMenu: wanted=%d up=%d wifi=%d msg='%s'", (int)sessionWanted, (int)sessionUp, (int)WiFi.status(), mmsg);   // DEBUG-CONNECT
   if (overlay == OV_PING) pingStop();   // don't leave a ping running in the background
   overlay = OV_NONE;                    // a pop-up never survives into the menu
   vtMode = false;                       // (a telnet session keeps running in the background)
@@ -4385,6 +4355,8 @@ static void connectTo(int idx) {
     wifiEntry();
     return;
   }
+  DBGLOG("connectTo %d '%s' %s:%u tls=%d wifi=%d heap %u largest %u", idx, saved[idx].name, saved[idx].host,
+         (unsigned)saved[idx].port, (int)saved[idx].tls, (int)WiFi.status(), DBGHEAP());   // DEBUG-CONNECT
   client->stop(); sessionUp = false;
   strlcpy(cfgHost, saved[idx].host, sizeof cfgHost);
   cfgPort = saved[idx].port;
@@ -4780,7 +4752,6 @@ static int czGet(int it) {
   switch (it) {
     case CZ_ROWS:     return cfgRows == 24 ? 0 : cfgRows == 32 ? 1 : 2;
     case CZ_FONT:     return cfgFont == 1 ? 0 : cfgFont == 2 ? 1 : 2;
-    case CZ_ASPECT:   return cfgAspect;
     case CZ_CURSHAPE: return cfgCurShape;
     case CZ_CURBLINK: return cfgCurBlink ? 0 : 1;
     case CZ_FLDDOTS:  return cfgFieldDots ? 0 : 1;
@@ -4807,25 +4778,6 @@ static void czSet(int it, int i) {
       layoutFonts();
       snprintf(mmsg, sizeof mmsg, "Terminal font: %s", fontName());
       break;
-    case CZ_ASPECT: {
-      // 4:3 is the standard 640x480 mode every monitor shows, so it is saved
-      // at once. A wide mode might not be shown at all, so it is kept only
-      // when confirmed with Y (any other key, or 12 s, goes back).
-      if (i == cfgAspect && !aspectPending) break;
-      uint8_t was = cfgAspect;
-      cfgAspect = i;
-      if (!aspectPending) aspectPrev = was;
-      setAspectMode(cfgAspect);
-      if (cfgAspect == 0) {
-        aspectPending = false;
-        prefs.putUChar("aspect", cfgAspect);
-        snprintf(mmsg, sizeof mmsg, "Display aspect saved: %s", ASPECT_NAME[cfgAspect]);
-      } else {
-        aspectPending = true; aspectDeadline = millis() + 12000;
-        snprintf(mmsg, sizeof mmsg, "%s - press Y within 12 s to keep it", ASPECT_NAME[cfgAspect]);
-      }
-      break;
-    }
     case CZ_CURSHAPE: cfgCurShape = i; prefs.putUChar("curshape", cfgCurShape); break;
     case CZ_CURBLINK: cfgCurBlink = (i == 0); prefs.putBool("curblink", cfgCurBlink); break;
     case CZ_FLDDOTS:  cfgFieldDots = (i == 0); prefs.putBool("fdots", cfgFieldDots); break;
@@ -5286,7 +5238,10 @@ static void menuKey(const VirtualKeyItem& k) {
       else if (k.ASCII == 'a' || k.ASCII == 'A') beginEdit(-1);
       else if ((k.ASCII == 'e' || k.ASCII == 'E') && connCount) beginEdit(csel);
       else if (k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') beginDelete(csel);
-      else if (enter) { if (connCount) connectTo(csel); else beginEdit(-1); }
+      else if (enter) {
+        DBGLOG("host list: Enter, csel=%d of %d, ssid set=%d", csel, connCount, (int)(cfgSsid[0] != 0));   // DEBUG-CONNECT
+        if (connCount) connectTo(csel); else beginEdit(-1);
+      }
       break;
     }
 
@@ -5318,18 +5273,6 @@ static void menuKey(const VirtualKeyItem& k) {
 
     case M_CUSTOM: {                     // Customization: arrows move, SPACEBAR selects
       const CzItem& c = CZ[czItem];
-      // A wide aspect waits for Y. Moving along the aspect line and choosing
-      // another aspect keep it waiting; any other key goes back first.
-      if (aspectPending) {
-        if (k.ASCII == 'y' || k.ASCII == 'Y') {
-          aspectPending = false;
-          prefs.putUChar("aspect", cfgAspect);
-          snprintf(mmsg, sizeof mmsg, "Display aspect saved: %s", ASPECT_NAME[cfgAspect]);
-          return;
-        }
-        bool onAspect = (czItem == CZ_ASPECT) && (k.vk == VK_LEFT || k.vk == VK_RIGHT || k.ASCII == ' ');
-        if (!onAspect) revertAspect();
-      }
       if (f3 || hot) { mstate = M_SETUP; return; }
       if (k.vk == VK_UP || k.vk == VK_DOWN || k.vk == VK_TAB) {
         int dir = (k.vk == VK_UP || (k.vk == VK_TAB && k.SHIFT)) ? -1 : 1;
@@ -5403,23 +5346,9 @@ static void menuKey(const VirtualKeyItem& k) {
   }
 }
 
-// Unconfirmed aspect change: go back to the previous mode.
-static void revertAspect() {
-  aspectPending = false;
-  cfgAspect = aspectPrev;
-  setAspectMode(cfgAspect);
-  snprintf(mmsg, sizeof mmsg, "Display aspect not confirmed - back to %s", ASPECT_NAME[cfgAspect]);
-  menuDirty = true;
-}
 
 static void menuTick() {
   static uint32_t lastSig = 0;
-  if (aspectPending && (int32_t)(millis() - aspectDeadline) >= 0) revertAspect();
-  if (aspectPending && millis() - lastMenuDraw > 1000) {   // count down in the message line
-    snprintf(mmsg, sizeof mmsg, "%s - press Y within %lu s to keep it", ASPECT_NAME[cfgAspect],
-             (unsigned long)((aspectDeadline - millis() + 999) / 1000));
-    menuDirty = true;
-  }
   {                                                  // redraw when WiFi/session state changes (status line)
     uint32_t sig = (uint32_t)WiFi.status() | (sessionUp ? 0x100 : 0);
     if (sig != lastSig) { lastSig = sig; menuDirty = true; }
@@ -5476,6 +5405,7 @@ static void wifiService() {
   if (!cfgSsid[0] || WiFi.status() == WL_CONNECTED) return;
   if (netLastTry == 0 || millis() - netLastTry > 10000) {
     netLastTry = millis();
+    DBGLOG("wifiService: WiFi.begin('%s'), status was %d", cfgSsid, (int)WiFi.status());   // DEBUG-CONNECT
     WiFi.disconnect();
     WiFi.begin(cfgSsid, cfgPass[0] ? cfgPass : nullptr);
   }
@@ -5498,8 +5428,9 @@ static void hostService() {
   if (!sessionWanted) { openMenu(); return; }
 
   if (WiFi.status() != WL_CONNECTED) {
-    if (!wifiWaitStart) wifiWaitStart = millis();
+    if (!wifiWaitStart) { wifiWaitStart = millis(); DBGLOG("hostService: waiting for WiFi, status %d", (int)WiFi.status()); }   // DEBUG-CONNECT
     if (millis() - wifiWaitStart > 30000) {          // WiFi didn't come up: back to the menu
+      DBGLOG("hostService: WiFi timeout after 30 s, status %d", (int)WiFi.status());   // DEBUG-CONNECT
       wifiWaitStart = 0;
       sessionWanted = false;
       client->stop(); sessionUp = false;   // the old session can't survive; don't leave it half-open
@@ -5517,6 +5448,9 @@ static void hostService() {
   if (!sessionUp) {
     setStatus("CONNECTING"); render();
     Serial.printf("net: connecting to %s:%u (wifi ip %s)\n", cfgHost, (unsigned)cfgPort, WiFi.localIP().toString().c_str());
+    DBGLOG("hostService: connecting %s:%u tls=%d ip %s heap %u largest %u", cfgHost, (unsigned)cfgPort, (int)cfgTls,
+           WiFi.localIP().toString().c_str(), DBGHEAP());   // DEBUG-CONNECT
+    uint32_t dbgT0 = millis();   // DEBUG-CONNECT
     bool ok;
     if (cfgTls) ok = tlsConnect();
     else {
@@ -5524,6 +5458,8 @@ static void hostService() {
       ok = plainClient.connect(cfgHost, cfgPort, 5000);
       if (ok) plainClient.setNoDelay(true);
     }
+    DBGLOG("hostService: connect %s after %lu ms, tlsErr='%s' errno %d heap %u largest %u", ok ? "OK" : "FAILED",
+           (unsigned long)(millis() - dbgT0), tlsErr, errno, DBGHEAP());   // DEBUG-CONNECT
     if (ok) {
       strlcpy(netPeerIp, client->remoteIP().toString().c_str(), sizeof netPeerIp);   // for the info window
       sessionUp = true;
@@ -5540,6 +5476,8 @@ static void hostService() {
   }
 
   if (!client->connected()) {            // closed by the host (logoff, reset, ...)
+    DBGLOG("hostService: closed after %lu ms, rx %lu tx %lu txFailed=%d heap %u largest %u", (unsigned long)(millis() - netConnAt),
+           (unsigned long)netRx, (unsigned long)netTx, (int)netTxFailed, DBGHEAP());   // DEBUG-CONNECT
     Serial.printf("net: connection closed after %lu ms (received %lu bytes)%s\n",
                   (unsigned long)(millis() - netConnAt), (unsigned long)netRx,
                   netTxFailed ? " - send failed" : "");
@@ -5651,11 +5589,16 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.1.0 build 70 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.1.1 build 71 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
   prefs.begin("tn3270", false);
+#if DBG_CONNECT   // DEBUG-CONNECT
+  dbgLoad();
+  Serial.printf("DBG saved log (%d bytes) ----------\n%s\nDBG end of saved log ----------\n", dbgLen, dbgBuf);
+  DBGLOG("=== boot %s, reset reason %d, heap %u largest %u", ESP3270_VERSION, (int)esp_reset_reason(), DBGHEAP());
+#endif
   loadConfig();
 #ifdef ESP3270_CLEAR_ADMIN_PW
   // Service build only (compiled with -DESP3270_CLEAR_ADMIN_PW): forget the
@@ -5679,7 +5622,7 @@ void setup() {
   fabgl::BitmappedDisplayController::queueSize = 128;
   Serial.printf("FabGL drawing queue: %d entries\n", fabgl::BitmappedDisplayController::queueSize);
   display.begin();
-  display.setResolution(ASPECT_MODE[cfgAspect], VGA_VIEW_W, VGA_VIEW_H);
+  display.setResolution(VGA_MODE, VGA_VIEW_W, VGA_VIEW_H);
   applyPalette();
   canvas.setBrushColor(Color::Black);
   canvas.clear();
@@ -7403,7 +7346,6 @@ static void admHelp() {
      "  set font 1|2|3               1 IBM 3483, 2 IBM 3472, 3 FabGL Standard\n"
      "  set alarm bell|flash         set bellvol 0-100\n"
      "  set click on|off             set clickvol 0-100\n"
-     "  set aspect 4:3|16:10|16:9    display aspect\n"
      "  wifi <ssid> [password]       WiFi network (used after reboot)\n"
      "  passwd <new password>        change the admin password\n"
      "  reboot                       restart the terminal\n"
@@ -7411,10 +7353,10 @@ static void admHelp() {
 }
 
 static void admSettings() {
-  ao("rows     %d\nfont     %d (%s)\nalarm    %s\nbellvol  %u\nclick    %s\nclickvol %u\naspect   %s\nwifi     %s\n",
+  ao("rows     %d\nfont     %d (%s)\nalarm    %s\nbellvol  %u\nclick    %s\nclickvol %u\nwifi     %s\n",
      cfgRows, cfgFont == 1 ? 1 : cfgFont == 2 ? 2 : 3, fontName(), cfgAlarm ? "flash" : "bell",
      (unsigned)cfgBellVolume, cfgKeyClick ? "on" : "off", (unsigned)cfgKeyClickVolume,
-     ASPECT_NAME[cfgAspect], cfgSsid[0] ? cfgSsid : "(not set)");
+     cfgSsid[0] ? cfgSsid : "(not set)");
 }
 
 static int admPct(const char* v) { int n = atoi(v); return n < 0 ? 0 : n > 100 ? 100 : n; }
@@ -7503,18 +7445,6 @@ static void admExec(char* line) {
       cfgKeyClick = !strcmp(v, "on"); prefs.putBool("keyclick", cfgKeyClick); ao("click %s\n", v);
     } else if (!strcmp(k, "clickvol")) {
       cfgKeyClickVolume = admPct(v); prefs.putUChar("kcv", cfgKeyClickVolume); ao("clickvol %u\n", (unsigned)cfgKeyClickVolume);
-    } else if (!strcmp(k, "aspect")) {
-      int a = !strcmp(v, "4:3") ? 0 : !strcmp(v, "16:10") ? 1 : !strcmp(v, "16:9") ? 2 : -1;
-      if (a < 0) ao("use 4:3, 16:10 or 16:9\n");
-      else {
-        if (overlay != OV_NONE) closeOverlay();   // the mode change clears the screen
-        aspectPending = false; cfgAspect = a; prefs.putUChar("aspect", cfgAspect);
-        setAspectMode(cfgAspect);
-        if (menuMode) menuDirty = true;
-        else if (vtMode) { for (int r = 0; r <= VT_ROWS; r++) vtDirty[r] = true; vtFormDirty = true; }
-        else { invalidateRows(); markAll(); }
-        ao("aspect %s\n", ASPECT_NAME[a]);
-      }
     } else ao("unknown setting or value - type 'help'\n");
   }
   else if (!strcmp(c, "wifi")) {
@@ -7738,6 +7668,10 @@ static void admService() {
 }
 
 void loop() {
+#if DBG_CONNECT   // DEBUG-CONNECT: log every WiFi status change (3 = connected)
+  { static int lastWs = -1; int ws = (int)WiFi.status();
+    if (ws != lastWs) { DBGLOG("WiFi status %d -> %d, menu=%d mstate=%d", lastWs, ws, (int)menuMode, (int)mstate); lastWs = ws; } }
+#endif
   alarmService();
   admService();                        // SSH admin server (port 22)
   pingService();

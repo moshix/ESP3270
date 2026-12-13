@@ -65,8 +65,8 @@ int main() {
 
   // Cursor moves skip headings and stay on their page
   CHECK(czFirst(0) == CZ_ROWS && czFirst(1) == CZ_ALARM);
-  CHECK(czStep(CZ_ASPECT, 1) == CZ_CURSHAPE);             // over the "Cursor" heading
-  CHECK(czStep(CZ_CURSHAPE, -1) == CZ_ASPECT);
+  CHECK(czStep(CZ_FONT, 1) == CZ_CURSHAPE);               // over the "Cursor" heading
+  CHECK(czStep(CZ_CURSHAPE, -1) == CZ_FONT);
   CHECK(czStep(CZ_CURBLINK, 1) == CZ_FLDDOTS);
   CHECK(czStep(CZ_FLDDOTS, 1) == CZ_FLDDOTS);             // last on page 0
   CHECK(czStep(CZ_ROWS, -1) == CZ_ROWS);                  // first on page 0
