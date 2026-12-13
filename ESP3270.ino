@@ -86,8 +86,9 @@
  * TERMINAL TYPE AND PROTOCOL
  *   - MVS-TK5 login tested in 24-row mode using IBM-3278-2-E.
  *   - Announces IBM-3278-3-E (32 rows, the default), IBM-3278-2-E (24 rows) or IBM-3278-4-E (43 rows).
- *   - TN3270 over telnet: TERMINAL-TYPE, BINARY and END-OF-RECORD. TN3270E is not supported, and
- *     neither is TLS.
+ *   - TN3270 over telnet: TERMINAL-TYPE, BINARY and END-OF-RECORD. TN3270E is not supported.
+ *   - TLS per saved host (setting "Use TLS"): the host's certificate is remembered on the
+ *     first connection and a changed certificate is refused (there is no CA list on the board).
  *   - Write, Erase/Write, Erase/Write Alternate, Erase All Unprotected, Read Buffer, Read Modified and
  *     Read Modified All, plus Write Structured Field (Query reply with screen size, Erase/Reset and
  *     Outbound 3270DS). Extended attributes (SFE, SA, MF) are handled for colour and highlighting.
@@ -109,6 +110,8 @@
  */
 
 #include <WiFi.h>
+#include <WiFiClientSecure.h>   // TLS for 3270 hosts that offer it
+#include "mbedtls/platform.h"  // mbedtls memory goes to PSRAM (see setup)
 #include <Preferences.h>
 #include <esp_wifi.h>
 #include <esp_timer.h>
@@ -360,7 +363,16 @@ PS2Controller   ps2;
 SoundGenerator  soundGenerator;          // audio jack (DAC, GPIO 25)
 KeyClickWaveformGenerator sineWave;   // sample-timed bell channel
 KeyClickWaveformGenerator keyClickWave; // sample-shaped key-click channel
-WiFiClient      client;
+// 3270 connection: plain TCP, or TLS for hosts marked so. 'client' points at
+// the one in use; WiFiClientSecure derives from WiFiClient and overrides
+// connect / read / write / available / connected / stop.
+static WiFiClient       plainClient;
+static WiFiClientSecure tlsClient;
+static WiFiClient*      client = &plainClient;
+static bool cfgTls = false;            // the current / next session uses TLS
+static char tlsFp[65] = "";            // SHA-256 of the host certificate (hex), TLS sessions
+static char netPeerIp[16] = "-";       // host address, for the info window
+static uint32_t fnv1a(const char* s);
 
 // Screen buffer. fab[]: bit7 = this cell is a field attribute,
 // bits0-5 = attribute (0x20 prot, 0x10 numeric, 0x0C intensity, 0x01 MDT)
@@ -2843,13 +2855,13 @@ static void putText(int row, int col, const char* s) {
 // a partial 3270 record (missing its IAC EOR) would leave the host waiting and
 // corrupt everything after it, so a short write ends the session instead.
 static bool netSend(const uint8_t* d, size_t n) {
-  if (!client.connected()) return false;
-  size_t sent = client.write(d, n);
+  if (!client->connected()) return false;
+  size_t sent = client->write(d, n);
   netTx += sent;
   if (sent != n) {
     Serial.printf("net: send cut short (%u of %u bytes), closing the session\n", (unsigned)sent, (unsigned)n);
     netTxFailed = true;
-    client.stop();
+    client->stop();
     return false;
   }
   return true;
@@ -2907,7 +2919,7 @@ static void sendScreen(uint8_t aid, int mode) {
 }
 
 static bool sendAID(uint8_t aid) {
-  if (!client.connected()) { inhibit("X NOT CONNECTED"); return false; }
+  if (!client->connected()) { inhibit("X NOT CONNECTED"); return false; }
   bool shortRead = (aid == AID_CLEAR || aid == AID_PA1 || aid == AID_PA2 || aid == AID_PA3);
   if (aid == AID_CLEAR) { setLogicalSize(false); clearBuffer(); setCursor(0); markAll(); }   // Clear returns to the default size
   sendScreen(aid, shortRead ? 0 : 1);
@@ -3532,7 +3544,7 @@ static char curConnName[24] = "";
 // Saved configuration: WiFi + list of host connections
 // ---------------------------------------------------------------------------
 constexpr int MAXCONN = 16;
-struct SavedConn { char name[24]; char host[64]; uint16_t port; };
+struct SavedConn { char name[24]; char host[64]; uint16_t port; bool tls; };
 static SavedConn saved[MAXCONN];
 static int connCount = 0;
 static int lastConn = -1;   // index of the connection used last (-1 = none yet)
@@ -3546,6 +3558,7 @@ static void saveConns() {
     snprintf(k, sizeof k, "n%d", i); prefs.putString(k, saved[i].name);
     snprintf(k, sizeof k, "h%d", i); prefs.putString(k, saved[i].host);
     snprintf(k, sizeof k, "p%d", i); prefs.putUShort(k, saved[i].port);
+    snprintf(k, sizeof k, "t%d", i); prefs.putBool(k, saved[i].tls);
   }
 }
 
@@ -3586,6 +3599,7 @@ static void loadConfig() {
     strlcpy(saved[i].name, n.c_str(), sizeof saved[i].name);
     strlcpy(saved[i].host, h.c_str(), sizeof saved[i].host);
     saved[i].port = prefs.getUShort(k, 3270);
+    snprintf(k, sizeof k, "t%d", i); saved[i].tls = prefs.getBool(k, false);
   }
   bool renamed = false;                // built-in entry used to be called "Moshix" / "Moshix BBS"
   for (int i = 0; i < connCount; i++)
@@ -3636,7 +3650,7 @@ static void saveWifiConfig() {
 // ---------------------------------------------------------------------------
 enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP };
 static int asel = 0;                // selected key on the AID key mapping screen
-enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT, TG_ADMPW, TG_ADMPW2 };
+enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT, TG_CTLS, TG_ADMPW, TG_ADMPW2 };
 static char admPend[64] = "";      // first entry of a new admin password
 constexpr int MAXSCAN = 24, SHOWSCAN = 16;
 
@@ -3656,6 +3670,7 @@ static const char* tprompt = "";
 static char     pendSsid[33] = "", pendPass[65] = "";
 static char     pendName[24] = "", pendHost[64] = "";
 static uint16_t pendPort = 3270;
+static bool     pendTls = false;
 static uint32_t connStart = 0, lastMenuDraw = 0;
 static uint32_t scanStart = 0;
 static uint16_t scanDwell = 150;
@@ -3962,13 +3977,14 @@ static void beginEdit(int idx) {
     strlcpy(pendName, saved[idx].name, sizeof pendName);
     strlcpy(pendHost, saved[idx].host, sizeof pendHost);
     pendPort = saved[idx].port;
-  } else { pendName[0] = 0; pendHost[0] = 0; pendPort = 3270; }
+    pendTls = saved[idx].tls;
+  } else { pendName[0] = 0; pendHost[0] = 0; pendPort = 3270; pendTls = false; }
   startText(TG_CNAME, "Connection name:", pendName, 20, false);
 }
 
 // ---- WiFi connect from the menu ----
 static void startConnect() {
-  client.stop(); sessionUp = false; sessionWanted = false;
+  client->stop(); sessionUp = false; sessionWanted = false;
   WiFi.disconnect();
   delay(100);
   WiFi.begin(pendSsid, pendPass[0] ? pendPass : nullptr);
@@ -4004,15 +4020,69 @@ static void closeMenu() {
   markAll();
 }
 
+// ---- TLS ----
+// No CA certificates are kept on the board, so the chain is not checked.
+// Instead the host certificate is pinned: its SHA-256 is saved on the first
+// TLS connection to host:port, and a later connection with a different
+// certificate is refused. Editing the host and choosing TLS again forgets the
+// pin, so a renewed certificate can be accepted on purpose.
+static char tlsErr[72] = "";            // why the last TLS connect failed
+
+static void tlsPinKey(const char* host, unsigned port, char nk[16]) {
+  char id[80]; snprintf(id, sizeof id, "%s:%u", host, port);
+  snprintf(nk, 16, "tf%08lx", (unsigned long)fnv1a(id));
+}
+
+static void tlsForget(const char* host, unsigned port) {
+  char nk[16]; tlsPinKey(host, port, nk);
+  if (prefs.isKey(nk)) prefs.remove(nk);
+}
+
+static bool tlsConnect() {
+  tlsErr[0] = 0; tlsFp[0] = 0;
+  client = &tlsClient;
+  tlsClient.setInsecure();               // chain not checked: the certificate is pinned below
+  tlsClient.setHandshakeTimeout(15);
+  if (!tlsClient.connect(cfgHost, cfgPort, 8000)) {
+    snprintf(tlsErr, sizeof tlsErr, "TLS connection to %.24s failed", curConnName);
+    return false;
+  }
+  const mbedtls_x509_crt* crt = tlsClient.getPeerCertificate();
+  if (!crt) { tlsClient.stop(); snprintf(tlsErr, sizeof tlsErr, "%.24s sent no TLS certificate", curConnName); return false; }
+  uint8_t h[32];
+  mbedtls_sha256_ret(crt->raw.p, crt->raw.len, h, 0);
+  for (int i = 0; i < 32; i++) sprintf(tlsFp + 2 * i, "%02x", h[i]);
+  char nk[16]; tlsPinKey(cfgHost, cfgPort, nk);
+  String pin = prefs.isKey(nk) ? prefs.getString(nk, "") : String("");
+  if (!pin.length()) {                   // first TLS connection: remember this certificate
+    prefs.putString(nk, tlsFp);
+    Serial.printf("tls: certificate of %s:%u remembered, SHA-256 %s\n", cfgHost, (unsigned)cfgPort, tlsFp);
+    return true;
+  }
+  if (pin == tlsFp) return true;
+  tlsClient.stop();
+  Serial.printf("tls: certificate of %s:%u changed (now %s) - refused\n", cfgHost, (unsigned)cfgPort, tlsFp);
+  snprintf(tlsErr, sizeof tlsErr, "Cert of %.16s changed - refused (edit the host to accept)", curConnName);
+  return false;
+}
+
+// mbedtls memory (TLS and SSH) from PSRAM, internal RAM only as a fallback.
+static void* tlsCalloc(size_t n, size_t size) {
+  void* p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+static void tlsFree(void* p) { heap_caps_free(p); }
+
 static void connectTo(int idx) {
   if (!cfgSsid[0]) {
     snprintf(mmsg, sizeof mmsg, "Set up WiFi first");
     mstate = M_WIFI; msel = 0;
     return;
   }
-  client.stop(); sessionUp = false;
+  client->stop(); sessionUp = false;
   strlcpy(cfgHost, saved[idx].host, sizeof cfgHost);
   cfgPort = saved[idx].port;
+  cfgTls = saved[idx].tls;
   strlcpy(curConnName, saved[idx].name, sizeof curConnName);
   lastConn = idx;
   prefs.putChar("last", (int8_t)idx);
@@ -4036,14 +4106,14 @@ static bool autoConnect() {
 }
 
 static void disconnectSession() {
-  client.stop();
+  client->stop();
   sessionUp = false; sessionWanted = false;
   snprintf(mmsg, sizeof mmsg, "Disconnected");
 }
 
 // ---- drawing ----
 static void itemLabel(int i, char* out, size_t n) {
-  if (i < connCount) { snprintf(out, n, "%-22s %s:%u", saved[i].name, saved[i].host, (unsigned)saved[i].port); return; }
+  if (i < connCount) { snprintf(out, n, "%-22s %s:%u%s", saved[i].name, saved[i].host, (unsigned)saved[i].port, saved[i].tls ? "  TLS" : ""); return; }
   switch (i - connCount) {
     case 0:  snprintf(out, n, "[ Add connection ]"); break;
     case 1:  snprintf(out, n, "[ Delete connection ]"); break;
@@ -4188,7 +4258,7 @@ static void drawMenu() {
     case M_TEXT: {
       mline(2, tprompt, Color::BrightCyan);
       if (ttarget == TG_PASS) { snprintf(b, sizeof b, "Network: %s", pendSsid); mline(3, b, Color::BrightCyan); }
-      if (ttarget == TG_CHOST || ttarget == TG_CPORT) { snprintf(b, sizeof b, "Name: %s", pendName); mline(3, b, Color::BrightCyan); }
+      if (ttarget == TG_CHOST || ttarget == TG_CPORT || ttarget == TG_CTLS) { snprintf(b, sizeof b, "Name: %s", pendName); mline(3, b, Color::BrightCyan); }
       char disp[80]; int n = 0;
       for (int i = 0; i < tlen && n < 74; i++) disp[n++] = (tpass && !tshow) ? '*' : tbuf[i];
       disp[n++] = '_'; disp[n] = 0;
@@ -4331,14 +4401,24 @@ static void finishText() {
     case TG_CPORT: {
       int v = atoi(tbuf);
       if (v < 1 || v > 65535) { snprintf(mmsg, sizeof mmsg, "Invalid port number"); return; }
+      pendPort = v;
+      startText(TG_CTLS, "Use TLS encryption? (y/n) - the host must offer TN3270 over TLS:", pendTls ? "y" : "n", 1, false);
+      break;
+    }
+    case TG_CTLS: {
+      if (tlen != 1 || !strchr("yYnN", tbuf[0])) { snprintf(mmsg, sizeof mmsg, "Type y or n"); return; }
+      pendTls = (tbuf[0] == 'y' || tbuf[0] == 'Y');
+      int v = pendPort;
+      if (pendTls) tlsForget(pendHost, v);   // the next connection remembers the certificate anew
       SavedConn* c;
       if (editIdx >= 0) c = &saved[editIdx];
       else { c = &saved[connCount++]; csel = connCount - 1; }
       strlcpy(c->name, pendName, sizeof c->name);
       strlcpy(c->host, pendHost, sizeof c->host);
       c->port = v;
+      c->tls = pendTls;
       saveConns();
-      snprintf(mmsg, sizeof mmsg, "Saved %s", c->name);
+      snprintf(mmsg, sizeof mmsg, "Saved %s%s", c->name, c->tls ? " (TLS)" : "");
       mstate = M_CONN;
       break;
     }
@@ -4487,7 +4567,7 @@ static void menuKey(const VirtualKeyItem& k) {
           case 1:
             cfgSsid[0] = 0; cfgPass[0] = 0;
             prefs.remove("ssid"); prefs.remove("pass");
-            client.stop(); sessionUp = false; sessionWanted = false;
+            client->stop(); sessionUp = false; sessionWanted = false;
             WiFi.disconnect();
             snprintf(mmsg, sizeof mmsg, "Saved WiFi network forgotten");
             break;
@@ -4520,6 +4600,7 @@ static void menuKey(const VirtualKeyItem& k) {
       else if (k.vk == VK_F2 && tpass) tshow = !tshow;
       else if (!k.CTRL && !KALT(k) && k.ASCII >= 0x20 && k.ASCII < 0x7F && tlen < tmaxLen) {
         if (ttarget == TG_CPORT && (k.ASCII < '0' || k.ASCII > '9')) break;
+        if (ttarget == TG_CTLS && !strchr("yYnN", k.ASCII)) break;
         tbuf[tlen++] = k.ASCII; tbuf[tlen] = 0;
       }
       break;
@@ -4658,8 +4739,8 @@ static void wifiService() {
 static void hostRead() {
   uint8_t buf[512];
   int avail;
-  while ((avail = client.available()) > 0) {
-    int n = client.read(buf, avail > (int)sizeof buf ? sizeof buf : avail);
+  while ((avail = client->available()) > 0) {
+    int n = client->read(buf, avail > (int)sizeof buf ? sizeof buf : avail);
     if (n <= 0) break;
     netRx += n; netLastRxAt = millis();
     for (int i = 0; i < n; i++) telnetByte(buf[i]);
@@ -4674,7 +4755,7 @@ static void hostService() {
     if (millis() - wifiWaitStart > 30000) {          // WiFi didn't come up: back to the menu
       wifiWaitStart = 0;
       sessionWanted = false;
-      client.stop(); sessionUp = false;   // the old session can't survive; don't leave it half-open
+      client->stop(); sessionUp = false;   // the old session can't survive; don't leave it half-open
       kbLocked = true;
       snprintf(mmsg, sizeof mmsg, "WiFi did not connect - check WiFi settings");
       openMenu();
@@ -4689,25 +4770,36 @@ static void hostService() {
   if (!sessionUp) {
     setStatus("CONNECTING"); render();
     Serial.printf("net: connecting to %s:%u (wifi ip %s)\n", cfgHost, (unsigned)cfgPort, WiFi.localIP().toString().c_str());
-    if (client.connect(cfgHost, cfgPort, 5000)) {
-      client.setNoDelay(true);
+    bool ok;
+    if (cfgTls) ok = tlsConnect();
+    else {
+      client = &plainClient;
+      ok = plainClient.connect(cfgHost, cfgPort, 5000);
+      if (ok) plainClient.setNoDelay(true);
+    }
+    if (ok) {
+      IPAddress ip;                      // for the info window (the TLS client hides its socket)
+      if (cfgTls ? WiFi.hostByName(cfgHost, ip) : (ip = plainClient.remoteIP(), true))
+        strlcpy(netPeerIp, ip.toString().c_str(), sizeof netPeerIp);
+      else strlcpy(netPeerIp, "-", sizeof netPeerIp);
       sessionUp = true;
       onConnected();
     } else {
       Serial.println("net: connect failed");
       sessionWanted = false;
-      snprintf(mmsg, sizeof mmsg, "Could not connect to %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
+      if (cfgTls && tlsErr[0]) strlcpy(mmsg, tlsErr, sizeof mmsg);
+      else snprintf(mmsg, sizeof mmsg, "Could not connect to %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
       setStatus("OFFLINE");
       openMenu();
     }
     return;
   }
 
-  if (!client.connected()) {            // closed by the host (logoff, reset, ...)
+  if (!client->connected()) {            // closed by the host (logoff, reset, ...)
     Serial.printf("net: connection closed after %lu ms (received %lu bytes)%s\n",
                   (unsigned long)(millis() - netConnAt), (unsigned long)netRx,
                   netTxFailed ? " - send failed" : "");
-    client.stop();
+    client->stop();
     sessionUp = false; sessionWanted = false;
     if (netTxFailed) snprintf(mmsg, sizeof mmsg, "Connection to %s lost (send failed)", curConnName);
     else             snprintf(mmsg, sizeof mmsg, "Connection to %s closed by host", curConnName);
@@ -4786,6 +4878,9 @@ void setup() {
   ps2.begin(PS2Preset::KeyboardPort0, KbdMode::CreateVirtualKeysQueue);
 
   // Initialize WiFi after VGA, audio and keyboard have allocated their resources.
+  // TLS and SSH: mbedtls is built to allocate from internal RAM only, which
+  // a TLS session (16 KB receive buffer and more) would nearly use up.
+  if (psramFound()) mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);
   Serial.printf("before WiFi: heap=%u, DMA free=%u, DMA largest=%u bytes\n",
                 (unsigned)ESP.getFreeHeap(),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
@@ -4860,11 +4955,15 @@ static void drawInfo() {
   // each line at most 50 characters so it stays inside the window
   canvas.setPenColor(Color::BrightCyan);
   snprintf(b, sizeof b, "Host      : %.38s", cfgHost);                      canvas.drawText(x + 8, ty + 0 * lh, b);
-  String ip = client.connected() ? client.remoteIP().toString() : String("-");
-  snprintf(b, sizeof b, "Address   : %s  port %u", ip.c_str(), (unsigned)cfgPort); canvas.drawText(x + 8, ty + 1 * lh, b);
-  // This build has no TLS: WiFiClient is plain TCP.
-  canvas.setPenColor(Color::BrightRed);
-  snprintf(b, sizeof b, "Security  : plain TCP - not encrypted (no TLS)");  canvas.drawText(x + 8, ty + 2 * lh, b);
+  snprintf(b, sizeof b, "Address   : %s  port %u", sessionUp ? netPeerIp : "-", (unsigned)cfgPort); canvas.drawText(x + 8, ty + 1 * lh, b);
+  if (sessionUp && cfgTls) {
+    canvas.setPenColor(Color::BrightGreen);
+    snprintf(b, sizeof b, "Security  : TLS, certificate %.16s...", tlsFp);
+  } else {
+    canvas.setPenColor(Color::BrightRed);
+    snprintf(b, sizeof b, "Security  : plain TCP - not encrypted");
+  }
+  canvas.drawText(x + 8, ty + 2 * lh, b);
   canvas.setPenColor(Color::White);
   snprintf(b, sizeof b, "Sent      : %lu bytes", (unsigned long)netTx);     canvas.drawText(x + 8, ty + 3 * lh, b);
   snprintf(b, sizeof b, "Received  : %lu bytes", (unsigned long)netRx);     canvas.drawText(x + 8, ty + 4 * lh, b);
@@ -6138,7 +6237,7 @@ static void admHelp() {
   ao("Commands:\n"
      "  status                       board, WiFi and session state\n"
      "  hosts                        list saved 3270 hosts\n"
-     "  addhost <name> <host> [port] add a 3270 host (port 3270 if left out)\n"
+     "  addhost <name> <host> [port] [tls]  add a 3270 host (port 3270 if left out)\n"
      "  delhost <number>             delete a saved host\n"
      "  set                          show settings\n"
      "  set rows 24|32|43            3270 screen size (next connection)\n"
@@ -6166,7 +6265,7 @@ static int admPct(const char* v) { int n = atoi(v); return n < 0 ? 0 : n > 100 ?
 static bool menuEditingHosts() {
   if (!menuMode) return false;
   if (mstate == M_DELCONF || delMode) return true;
-  return mstate == M_TEXT && (ttarget == TG_CNAME || ttarget == TG_CHOST || ttarget == TG_CPORT);
+  return mstate == M_TEXT && (ttarget == TG_CNAME || ttarget == TG_CHOST || ttarget == TG_CPORT || ttarget == TG_CTLS);
 }
 
 static void admExec(char* line) {
@@ -6183,7 +6282,7 @@ static void admExec(char* line) {
     ao("WiFi     %s %s", cfgSsid[0] ? cfgSsid : "(not set)", wup ? "connected" : "not connected");
     if (wup) ao(", IP %s, %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
     ao("\n3270     %s", sessionUp ? "connected to " : "no session");
-    if (sessionUp) ao("%s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
+    if (sessionUp) ao("%s (%s:%u)%s", curConnName, cfgHost, (unsigned)cfgPort, cfgTls ? " TLS" : "");
     ao("\nVT100    %s", vtUp ? (vtProto == VP_SSH ? "SSH to " : "telnet to ") : "no session");
     if (vtUp) ao("%s", vtHost);
     ao("\nmemory   internal %u bytes free, PSRAM %u bytes free\n",
@@ -6191,14 +6290,14 @@ static void admExec(char* line) {
   }
   else if (!strcmp(c, "hosts")) {
     if (!connCount) ao("no saved hosts\n");
-    for (int i = 0; i < connCount; i++) ao("%2d  %-20s %s:%u\n", i + 1, saved[i].name, saved[i].host, (unsigned)saved[i].port);
+    for (int i = 0; i < connCount; i++) ao("%2d  %-20s %s:%u%s\n", i + 1, saved[i].name, saved[i].host, (unsigned)saved[i].port, saved[i].tls ? " TLS" : "");
   }
   else if ((!strcmp(c, "addhost") || !strcmp(c, "delhost")) && menuEditingHosts()) {
     ao("the host list is being edited on the terminal - try again later\n");
   }
   else if (!strcmp(c, "addhost")) {
     int port = argc >= 4 ? atoi(argv[3]) : 3270;
-    if (argc < 3) ao("usage: addhost <name> <host> [port]\n");
+    if (argc < 3) ao("usage: addhost <name> <host> [port] [tls]\n");
     else if (connCount >= MAXCONN) ao("the host list is full (%d)\n", MAXCONN);
     else if (port < 1 || port > 65535) ao("invalid port\n");
     else {
@@ -6206,8 +6305,10 @@ static void admExec(char* line) {
       strlcpy(s->name, argv[1], sizeof s->name);
       strlcpy(s->host, argv[2], sizeof s->host);
       s->port = port;
+      s->tls = argc >= 5 && !strcmp(argv[4], "tls");
+      if (s->tls) tlsForget(s->host, port);
       saveConns();
-      ao("added %d  %s %s:%d\n", connCount, s->name, s->host, port);
+      ao("added %d  %s %s:%d%s\n", connCount, s->name, s->host, port, s->tls ? " TLS" : "");
     }
   }
   else if (!strcmp(c, "delhost")) {
@@ -6485,7 +6586,7 @@ void loop() {
   while (ps2.keyboard()->getNextVirtualKey(&item, 0)) handleKey(item);
 
   if (vtMode && !menuMode) {            // VT100 screen: keep the 3270 session alive underneath
-    if (sessionUp && client.connected()) hostRead();
+    if (sessionUp && client->connected()) hostRead();
     vtService();
     return;
   }
