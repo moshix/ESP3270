@@ -40,14 +40,17 @@ int main() {
   CHECK(apCheck("secret", "", &err) == AP_AGAIN);
 
   // Which keys need the admin password
-  CHECK(hostKeyNeedsPw('a', false, false));               // add, even with no hosts
-  CHECK(hostKeyNeedsPw('A', false, true));
-  CHECK(hostKeyNeedsPw('e', false, true));                // edit a host
-  CHECK(!hostKeyNeedsPw('e', false, false));              // nothing to edit
-  CHECK(hostKeyNeedsPw('d', false, true));                // delete
-  CHECK(hostKeyNeedsPw(0, true, true));                   // Delete key
-  CHECK(!hostKeyNeedsPw(0, false, true));                 // Enter, arrows: connect / move
-  CHECK(!hostKeyNeedsPw('w', false, true));               // WiFi is in Setup now
+  CHECK(hostKeyNeedsPw('a', false, false, false));        // add, even with no hosts
+  CHECK(hostKeyNeedsPw('A', false, true, false));
+  CHECK(hostKeyNeedsPw('e', false, true, false));         // edit a host
+  CHECK(!hostKeyNeedsPw('e', false, false, false));       // nothing to edit
+  CHECK(hostKeyNeedsPw('d', false, true, false));         // delete
+  CHECK(hostKeyNeedsPw(0, true, true, false));            // Delete key
+  CHECK(!hostKeyNeedsPw(0, false, true, false));          // arrows: move
+  CHECK(!hostKeyNeedsPw('w', false, true, false));        // WiFi is in Setup now
+  CHECK(hostKeyNeedsPw('\r', false, false, true));        // Enter on an empty list adds a host
+  CHECK(!hostKeyNeedsPw('\r', false, true, true));        // Enter on a host only connects
+  CHECK(!hostKeyNeedsPw(0, false, false, false));         // a move key on an empty list
   CHECK(setupItemNeedsPw(SU_WIFI) && setupItemNeedsPw(SU_PASSWORD) && setupItemNeedsPw(SU_AIDMAP));
   CHECK(!setupItemNeedsPw(SU_DISPLAY) && !setupItemNeedsPw(SU_SOUND));   // only SPACEBAR changes there
   CHECK(!setupItemNeedsPw(SU_KEYS) && !setupItemNeedsPw(SU_HELP) && !setupItemNeedsPw(SU_HOSTS));

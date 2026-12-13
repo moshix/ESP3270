@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.2 (Build72)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.3 (Build73)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -123,8 +123,9 @@
 #include <libssh/server.h>
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
+#include "mbedtls/platform_util.h"   // mbedtls_platform_zeroize: wipe password digests
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.1.2"
+#define ESP3270_VERSION "3.1.3"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -531,7 +532,9 @@ static int glyphOff = 0;       // vertical offset of the glyph inside its row (C
 static const FontInfo* termFont = &fabgl::FONT_8x14; static int termFontH = 14, termPitch = 15;
 static const FontInfo* menuFont = &fabgl::FONT_8x14; static int menuFontH = 14, menuPitch = 15;
 // The setup menu uses 33 text lines (a smaller font) so more saved hosts fit.
-// Pop-up windows and the VT100 screen keep the larger 25-line font.
+// The Alt+F pop-ups (calculator, ping, info and the others) and the VT100
+// screen use the larger 25-line font; the menu's pop-up windows (host,
+// WiFi, password) are drawn in menu text cells with the menu font.
 constexpr int MENU_LINES = 33;
 static bool mcacheValid = false;   // menu line cache is in step with the screen (see MenuRow)
 // Bottom of every menu screen (IBM 3483 style): message line, function
@@ -3785,11 +3788,12 @@ enum { SU_DISPLAY, SU_SOUND, SU_WIFI, SU_PASSWORD, SU_AIDMAP, SU_KEYS, SU_HELP,
 // (when one is set). Display and sound only look until SPACEBAR selects.
 static bool setupItemNeedsPw(int item) { return item == SU_WIFI || item == SU_PASSWORD || item == SU_AIDMAP; }
 
-// Keys on the host list that change the saved hosts: A adds; E edits and
-// D / Delete delete when there is a host under the cursor.
-static bool hostKeyNeedsPw(char ascii, bool del, bool onHost) {
+// Keys on the host list that change the saved hosts: A adds, and so does
+// Enter on an empty list; E edits and D / Delete delete when there is a
+// host under the cursor (then Enter only connects).
+static bool hostKeyNeedsPw(char ascii, bool del, bool onHost, bool enter) {
   if (ascii == 'a' || ascii == 'A') return true;
-  if (!onHost) return false;
+  if (!onHost) return enter;
   return ascii == 'e' || ascii == 'E' || ascii == 'd' || ascii == 'D' || del;
 }
 
@@ -3895,8 +3899,13 @@ static uint32_t pwWaitUntil = 0;       // after a wrong password keys are ignore
 // The password is asked once per boot: once typed, settings stay unlocked
 // until the board restarts. The key that asked is kept and run again.
 static bool     cfgUnlocked = false;
+// What runs once the password is right (askUnlock / wifiEntry):
+// GATE_KEY replays gateKey in the screen the window was opened from (the
+// key is one that menuKey handles there); GATE_WIFI opens the WiFi window
+// (boot or a connection without WiFi, where no key asked for it).
+enum { GATE_NONE, GATE_KEY, GATE_WIFI };
 static VirtualKeyItem gateKey;
-static bool     gateHave = false;
+static uint8_t  gateAct = GATE_NONE;
 static bool admCheckPassword(const char* pw);
 
 static int      hfSel = HF_NAME;       // field with the focus
@@ -3994,7 +4003,7 @@ static void msep(int row) {
   }
   int y = VGA_Y0 + row * CELL_H;
   canvas.setPenColor(Color::Blue);
-  canvas.drawLine(4, y, COLS * CELL_W - 5, y);
+  canvas.drawLine(4, y, MW * CELL_W - 5, y);   // ends inside column 78, never in 79
 }
 
 // ---- keyboard map ----
@@ -4291,20 +4300,20 @@ static bool cfgLocked() { return admHash[0] && !cfgUnlocked; }
 // Ask for the admin password; once it is right, key k runs again.
 static void askUnlock(const VirtualKeyItem& k) {
   setBase();
-  gateKey = k; gateHave = true;
+  gateKey = k; gateAct = GATE_KEY;
   memset(pwTry, 0, sizeof pwTry); pwErr[0] = 0;
   pwSel = PW_PASS; pwShow = false;
   mstate = M_PWDLG;
 }
 
-// Open the WiFi window from outside the key handler (boot, no WiFi yet):
-// asks for the admin password first, like pressing W on the list.
+// Open the WiFi window from outside the key handler (boot, or Enter on a
+// host while no WiFi is saved): asks for the admin password first.
 static void wifiEntry() {
   mstate = M_CONN;
   if (!cfgLocked()) { openWifiDlg(); return; }
   VirtualKeyItem k; memset(&k, 0, sizeof k);
-  k.vk = VK_w; k.ASCII = 'w'; k.down = true;
   askUnlock(k);
+  gateAct = GATE_WIFI;                   // after the password: the WiFi window
 }
 
 static void openAdmDlg() {
@@ -4322,7 +4331,7 @@ static void openWifiMenu() {
 
 static void closeMenu() {
   menuMode = false;
-  gateHave = false;
+  gateAct = GATE_NONE;
   mmsg[0] = 0;
   applyFont(false);
   canvas.setBrushColor(Color::Black); canvas.clear();
@@ -4694,6 +4703,20 @@ static void drawAdmDlg() {
   dlgFrame(AD_ROW, AD_H);
 }
 
+// First row and height (in menu rows) of the pop-up window the current
+// state shows; false when no pop-up is open.
+static bool popupRows(int* top, int* h) {
+  switch (mstate) {
+    case M_HOSTDLG:                             *top = HD_ROW; *h = HD_H; return true;
+    case M_DELDLG: case M_DELCONF:              *top = DL_ROW; *h = DL_H; return true;
+    case M_WIFI: case M_SCANNING: case M_CONNECTING: *top = WD_ROW; *h = WD_H; return true;
+    case M_SCAN:                                *top = SD_ROW; *h = SD_H; return true;
+    case M_PWDLG:                               *top = PD_ROW; *h = PD_H; return true;
+    case M_ADMDLG:                              *top = AD_ROW; *h = AD_H; return true;
+  }
+  return false;
+}
+
 // ---- IBM 3483 style screens ----
 // Frame of every menu screen: the title centred in blue on row 0 (an
 // optional note, e.g. "More: +", at its right), a blue rule under it and
@@ -5009,10 +5032,22 @@ static void drawMenu() {
       if (m.used) mlineRawA(r, m.t, m.a);
       else { canvas.setBrushColor(Color::Black); int y = VGA_Y0 + r * CELL_H; canvas.fillRectangle(0, y, COLS * CELL_W - 1, y + CELL_H - 1); }
       if (mSepNow[r]) msep(r);
+      mRedrawn[r] = true;               // painted here too: counts as changed (pop-up check below)
     } else if (mSepNow[r] && mRedrawn[r]) msep(r);   // row text was painted after its separator
     m.sep = mSepNow[r];
   }
   mcacheValid = true;
+  // A base row repainted under an open pop-up is painted across the whole
+  // width and wipes part of the window. The window code only paints its
+  // black background when it opens (hdPainted false), so the base text
+  // would show through its blank areas: in that case paint it afresh.
+  // Nothing under the window changed: no repaint, no flash.
+  {
+    int top, h;
+    if (hdPainted && popupRows(&top, &h))
+      for (int r = top; r < top + h && r < MENU_LINES; r++)
+        if (mRedrawn[r]) { hdPainted = false; break; }
+  }
   if (mstate == M_HOSTDLG) drawHostDlg();   // pop-ups over the connection list
   if (mstate == M_DELDLG || mstate == M_DELCONF) drawDelDlg();
   if (mstate == M_WIFI || mstate == M_SCANNING || mstate == M_CONNECTING) drawWifiDlg();
@@ -5213,8 +5248,8 @@ static void scanDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
 }
 
 static void pwDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
-  if (k.vk == VK_ESCAPE || hot) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = mbase; return; }
-  if ((int32_t)(millis() - pwWaitUntil) < 0) return;   // a short wait after a wrong password
+  if (k.vk == VK_ESCAPE || hot) { gateAct = GATE_NONE; memset(pwTry, 0, sizeof pwTry); mstate = mbase; return; }
+  if (pwWaitUntil) return;               // short wait after a wrong password (menuTick ends it)
   pwErr[0] = 0;
   if (k.vk == VK_F2) { pwShow = !pwShow; return; }
   if (fieldMove(&pwSel, PW_COUNT, k)) return;
@@ -5223,18 +5258,21 @@ static void pwDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
   bool go = enter || (k.ASCII == ' ' && pwSel != PW_PASS);
   if (pwSel == PW_PASS && !enter) { fieldType(pwTry, 63, k); return; }
   if (!go) return;
-  if (pwSel == PW_CANCEL) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = mbase; return; }
+  if (pwSel == PW_CANCEL) { gateAct = GATE_NONE; memset(pwTry, 0, sizeof pwTry); mstate = mbase; return; }
   bool ok = admCheckPassword(pwTry);
   memset(pwTry, 0, sizeof pwTry);
   if (!ok) {
-    strlcpy(pwErr, "Wrong password", sizeof pwErr);
+    strlcpy(pwErr, "Wrong password - please wait", sizeof pwErr);
     pwSel = PW_PASS;
-    pwWaitUntil = millis() + 1500;       // slows down guessing
+    pwWaitUntil = millis() + 1500;       // slows down guessing; keys are ignored until then
     return;
   }
   cfgUnlocked = true;
   mstate = mbase;
-  if (gateHave) { gateHave = false; menuKey(gateKey); }   // now do what was asked
+  uint8_t act = gateAct;                 // now do what was asked
+  gateAct = GATE_NONE;
+  if (act == GATE_KEY) menuKey(gateKey);
+  else if (act == GATE_WIFI) openWifiDlg();
 }
 
 static void admDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
@@ -5279,7 +5317,7 @@ static void menuKey(const VirtualKeyItem& k) {
       if (f3) { if (sessionUp) closeMenu(); return; }
       // With an admin password set, adding, editing or deleting a host first
       // asks for it (once per boot), then the key runs.
-      if (cfgLocked() && hostKeyNeedsPw(k.ASCII, k.vk == VK_DELETE, connCount > 0)) { askUnlock(k); return; }
+      if (cfgLocked() && hostKeyNeedsPw(k.ASCII, k.vk == VK_DELETE, connCount > 0, enter)) { askUnlock(k); return; }
       if (connCount && k.vk == VK_UP) csel = (csel + connCount - 1) % connCount;
       else if (connCount && k.vk == VK_DOWN) csel = (csel + 1) % connCount;
       else if (k.vk == VK_HOME || k.vk == VK_PAGEUP) csel = 0;
@@ -5398,6 +5436,12 @@ static void menuKey(const VirtualKeyItem& k) {
 
 static void menuTick() {
   static uint32_t lastSig = 0;
+  // End of the wait after a wrong password: keys work again, and the
+  // window says so (keys typed during the wait were ignored).
+  if (pwWaitUntil && (int32_t)(millis() - pwWaitUntil) >= 0) {
+    pwWaitUntil = 0;
+    if (mstate == M_PWDLG) { strlcpy(pwErr, "Wrong password - type it again", sizeof pwErr); menuDirty = true; }
+  }
   {                                                  // redraw when WiFi/session state changes (status line)
     uint32_t sig = (uint32_t)WiFi.status() | (sessionUp ? 0x100 : 0);
     if (sig != lastSig) { lastSig = sig; menuDirty = true; }
@@ -5638,7 +5682,7 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.1.2 build 72 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.1.3 build 73 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
@@ -6945,8 +6989,8 @@ static void drawCursorWin() {
   }
   canvas.setBrushColor(Color::Black);
   canvas.setPenColor(Color::BrightGreen);
-  canvas.drawText(x + 8, ty + 3 * lh + 6, curLockedMsg ? "Locked: unlock in Alt+F12 Setup first  "
-                                                       : "Up/Down: choose   SPACEBAR: change     ");
+  canvas.drawText(x + 8, ty + 3 * lh + 6, curLockedMsg ? "Locked: change it in Alt+F12 Setup display "
+                                                       : "Up/Down: choose   SPACEBAR: change         ");
   canvas.drawText(x + 8, ty + 4 * lh + 2, "Esc or Alt+F3: close");
 }
 
@@ -7232,6 +7276,7 @@ static void openOverlay(uint8_t which) {
   canvas.selectFont(popFont);           // pop-ups use the larger font
   ovDirty = true;
   if (which == OV_CALC) rpnBtn = -1;
+  if (which == OV_CURSOR) curLockedMsg = false;   // a lock note from last time is stale
 }
 
 static void pingStop();
@@ -7328,8 +7373,9 @@ static void admHashPw(const char* salt, const char* pw, char out[65]) {
     mbedtls_sha256_update_ret(&c, h, 32);
     mbedtls_sha256_finish_ret(&c, h);
   }
-  mbedtls_sha256_free(&c);
+  mbedtls_sha256_free(&c);               // also wipes the context
   for (int i = 0; i < 32; i++) sprintf(out + 2 * i, "%02x", h[i]);
+  mbedtls_platform_zeroize(h, sizeof h); // no digest left on the stack
 }
 
 static bool admCheckPassword(const char* pw) {
@@ -7337,6 +7383,7 @@ static bool admCheckPassword(const char* pw) {
   char h[65]; admHashPw(admSalt, pw, h);
   uint8_t diff = 0;                      // compare without an early exit
   for (int i = 0; i < 64; i++) diff |= (uint8_t)(h[i] ^ admHash[i]);
+  mbedtls_platform_zeroize(h, sizeof h);
   return diff == 0;
 }
 
@@ -7349,6 +7396,7 @@ static void admSetPassword(const char* pw) {
     for (int i = 0; i < 8; i++) sprintf(admSalt + 2 * i, "%02x", r[i]);
     char h[65]; admHashPw(admSalt, pw, h);
     strlcpy(admHash, h, sizeof admHash);
+    mbedtls_platform_zeroize(h, sizeof h);
     p.putString("admsalt", admSalt); p.putString("admhash", admHash);
   }
   p.end();
@@ -7415,6 +7463,9 @@ static int admPct(const char* v) { int n = atoi(v); return n < 0 ? 0 : n > 100 ?
 static bool menuEditingHosts() {
   if (!menuMode) return false;
   if (mstate == M_DELCONF || mstate == M_DELDLG) return true;
+  // The unlock window may be holding E / D for a host under the cursor: an
+  // SSH addhost / delhost would shift the list under that pending key.
+  if (mstate == M_PWDLG && gateAct == GATE_KEY && mbase == M_CONN) return true;
   return mstate == M_HOSTDLG;
 }
 
@@ -7735,6 +7786,10 @@ void loop() {
   }
 
   if (menuMode) {
+    // Keep reading the 3270 session while the menu is open (as the VT100
+    // screen does): Setup is reachable during a session, and some hosts drop
+    // a client that stops answering. The screen is redrawn when the menu closes.
+    if (sessionUp && client->connected()) hostRead();
     if (isBase(mstate) || mstate == M_DELCONF || mstate == M_DELDLG) wifiService();   // retry WiFi only on the connection screens (never while scanning / typing a password)
     menuTick();
     delay(2);

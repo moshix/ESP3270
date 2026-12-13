@@ -1,5 +1,5 @@
 ESP3270
-USER GUIDE  •  Version 3.1.2 / Build 72  •  by Moshix
+USER GUIDE  •  Version 3.1.3 / Build 73  •  by Moshix
 A standalone Wi-Fi TN3270 terminal for Hercules, MVS-TK5 and other TN3270 hosts, using a VGA display and PS/2 keyboard.
 1. Hardware and installation
 TTGO VGA32 v1.2 or v1.4 (both tested), VGA monitor, PS/2 keyboard in port 0; optional speaker or headphones on the audio jack. PSRAM is not required.
