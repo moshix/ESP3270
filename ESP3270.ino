@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 2.8 (Build63)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0 (Build64)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "2.8"
+#define ESP3270_VERSION "3.0"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -2676,6 +2676,17 @@ static void applyPalette() {
 static void setAspectMode(uint8_t a) {
   display.setResolution(ASPECT_MODE[a], VGA_VIEW_W, VGA_VIEW_H);
   applyPalette();
+  // setResolution() frees and re-allocates the frame buffer. FabGL keeps a
+  // safety margin of internal RAM and silently returns fewer lines when it
+  // cannot get them all (WiFi and SSH now use RAM that was free at boot).
+  // Lay the screens out for the height we really have.
+  int vh = display.getViewPortHeight();
+  if (vh != vpH) {
+    Serial.printf("display: viewport now %d lines (was %d)\n", vh, vpH);
+    vpH = vh;
+    usableH = (vh < USABLE_LINES) ? vh : USABLE_LINES;
+    layoutFonts();
+  }
   // setResolution() resets the canvas drawing state: restore the text
   // background fill (needed for reverse video and the green menu bar) and
   // the font of whatever screen is showing.
@@ -2874,6 +2885,8 @@ static void tx(const uint8_t* d, size_t n) { netSend(d, n); }
 static void txIAC(uint8_t cmd, uint8_t opt) { uint8_t b[3] = {T_IAC, cmd, opt}; tx(b, 3); }
 
 static void oAdd(uint8_t b) { if (outLen < OUTB_SIZE - 4) outb[outLen++] = b; }
+// End of record: IAC EOR always fits (oAdd stops 4 bytes short of the end).
+static void oEnd() { outb[outLen++] = T_IAC; outb[outLen++] = T_EOR; }
 static void oData(uint8_t b) { oAdd(b); if (b == 0xFF) oAdd(0xFF); }
 static void oAddr(int a) { oData(ADDR12[(a >> 6) & 0x3F]); oData(ADDR12[a & 0x3F]); }
 
@@ -2917,7 +2930,7 @@ static void sendScreen(uint8_t aid, int mode) {
     }
   }
   if (mode != 0) Serial.printf("3270 TX header: %02X %02X %02X\n", outb[0], outb[1], outb[2]);
-  oAdd(T_IAC); oAdd(T_EOR);
+  oEnd();
   size_t sent = netSend(outb, outLen) ? (size_t)outLen : 0;
   Serial.printf("3270 TX: record bytes=%d sent=%u (including IAC EOR)\n", outLen, (unsigned)sent);
 }
@@ -3099,7 +3112,7 @@ static void sendQueryReply() {
                                0x00, 0x50, 0x00, 0x18,                                          //   default 80x24
                                0x00, 0x50, (uint8_t)(ROWS >> 8), (uint8_t)(ROWS & 0xFF)};       //   alternate 80xROWS
   oSF(implicitp, sizeof implicitp);
-  oAdd(T_IAC); oAdd(T_EOR);
+  oEnd();
   tx(outb, outLen);
   Serial.printf("WSF: sent query reply (%d x %d)\n", COLS, ROWS);
 }
@@ -3716,7 +3729,7 @@ static void mlineRaw(int row, const char* b, Color fg, Color bg);
 
 static void mline(int row, const char* s, Color fg = Color::White, Color bg = Color::Black) {
   char b[COLS + 1];
-  snprintf(b, sizeof b, " %-*s", COLS - 1, s);
+  snprintf(b, sizeof b, " %-*.*s", COLS - 2, COLS - 2, s);   // leading space + 78 = column 79 at most
   if (mDrawing && row >= 0 && row < MENU_LINES) {
     MenuRow& m = mcache[row];
     mTouched[row] = true;
@@ -4017,7 +4030,9 @@ static void startConnect() {
 }
 
 // ---- open / close ----
+static void pingStop();
 static void openMenu() {
+  if (overlay == OV_PING) pingStop();   // don't leave a ping running in the background
   overlay = OV_NONE;                    // a pop-up never survives into the menu
   vtMode = false;                       // (a telnet session keeps running in the background)
   menuMode = true; menuDirty = true;
@@ -4048,8 +4063,8 @@ static void closeMenu() {
 // No CA certificates are kept on the board, so the chain is not checked.
 // Instead the host certificate is pinned: its SHA-256 is saved on the first
 // TLS connection to host:port, and a later connection with a different
-// certificate is refused. Editing the host and choosing TLS again forgets the
-// pin, so a renewed certificate can be accepted on purpose.
+// certificate is refused. Editing the host and answering r to the TLS
+// question forgets the pin, so a renewed certificate can be accepted on purpose.
 static char tlsErr[72] = "";            // why the last TLS connect failed
 
 static void tlsPinKey(const char* host, unsigned port, char nk[16]) {
@@ -4086,7 +4101,7 @@ static bool tlsConnect() {
   if (pin == tlsFp) return true;
   tlsClient.stop();
   Serial.printf("tls: certificate of %s:%u changed (now %s) - refused\n", cfgHost, (unsigned)cfgPort, tlsFp);
-  snprintf(tlsErr, sizeof tlsErr, "Cert of %.16s changed - refused (edit the host to accept)", curConnName);
+  snprintf(tlsErr, sizeof tlsErr, "Cert of %.16s changed - refused (edit host, answer r)", curConnName);
   return false;
 }
 
@@ -4449,14 +4464,17 @@ static void finishText() {
       int v = atoi(tbuf);
       if (v < 1 || v > 65535) { snprintf(mmsg, sizeof mmsg, "Invalid port number"); return; }
       pendPort = v;
-      startText(TG_CTLS, "Use TLS encryption? (y/n) - the host must offer TN3270 over TLS:", pendTls ? "y" : "n", 1, false);
+      startText(TG_CTLS, "TLS? y = yes, n = no, r = yes and accept a new host certificate:", pendTls ? "y" : "n", 1, false);
       break;
     }
     case TG_CTLS: {
-      if (tlen != 1 || !strchr("yYnN", tbuf[0])) { snprintf(mmsg, sizeof mmsg, "Type y or n"); return; }
-      pendTls = (tbuf[0] == 'y' || tbuf[0] == 'Y');
+      if (tlen != 1 || !strchr("yYnNrR", tbuf[0])) { snprintf(mmsg, sizeof mmsg, "Type y, n or r"); return; }
+      pendTls = !(tbuf[0] == 'n' || tbuf[0] == 'N');
       int v = pendPort;
-      if (pendTls) tlsForget(pendHost, v);   // the next connection remembers the certificate anew
+      // Only r forgets the remembered certificate (the next connection then
+      // trusts and remembers whatever certificate the host shows).
+      bool forget = (tbuf[0] == 'r' || tbuf[0] == 'R');
+      if (forget) tlsForget(pendHost, v);
       SavedConn* c;
       if (editIdx >= 0) c = &saved[editIdx];
       else { c = &saved[connCount++]; csel = connCount - 1; }
@@ -4465,7 +4483,7 @@ static void finishText() {
       c->port = v;
       c->tls = pendTls;
       saveConns();
-      snprintf(mmsg, sizeof mmsg, "Saved %s%s", c->name, c->tls ? " (TLS)" : "");
+      snprintf(mmsg, sizeof mmsg, "Saved %s%s", c->name, !c->tls ? "" : forget ? " (TLS, certificate forgotten)" : " (TLS)");
       mstate = M_CONN;
       break;
     }
@@ -4648,7 +4666,7 @@ static void menuKey(const VirtualKeyItem& k) {
       else if (k.vk == VK_F2 && tpass) tshow = !tshow;
       else if (!k.CTRL && !KALT(k) && k.ASCII >= 0x20 && k.ASCII < 0x7F && tlen < tmaxLen) {
         if (ttarget == TG_CPORT && (k.ASCII < '0' || k.ASCII > '9')) break;
-        if (ttarget == TG_CTLS && !strchr("yYnN", k.ASCII)) break;
+        if (ttarget == TG_CTLS && !strchr("yYnNrR", k.ASCII)) break;
         tbuf[tlen++] = k.ASCII; tbuf[tlen] = 0;
       }
       break;
@@ -4745,7 +4763,9 @@ static void menuTick() {
       Serial.printf("WiFi scan: result %d at stage %d, restarting the WiFi driver\n", n, scanStage);
       scanStage++;
       scanDwell = 300;
-      restartWifiDriver();
+      // Restarting the driver drops the connection and with it every session:
+      // only do it when not connected; otherwise just scan again, slower.
+      if (WiFi.status() != WL_CONNECTED) restartWifiDriver();
       beginScan();
     }
     else if (n >= 0) collectScan(n);
@@ -4830,10 +4850,7 @@ static void hostService() {
       if (ok) plainClient.setNoDelay(true);
     }
     if (ok) {
-      IPAddress ip;                      // for the info window (the TLS client hides its socket)
-      if (cfgTls ? WiFi.hostByName(cfgHost, ip) : (ip = plainClient.remoteIP(), true))
-        strlcpy(netPeerIp, ip.toString().c_str(), sizeof netPeerIp);
-      else strlcpy(netPeerIp, "-", sizeof netPeerIp);
+      strlcpy(netPeerIp, client->remoteIP().toString().c_str(), sizeof netPeerIp);   // for the info window
       sessionUp = true;
       onConnected();
     } else {
@@ -4877,7 +4894,7 @@ static void allocBuffers();
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 2.8 build 63 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.0 build 64 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
@@ -5394,6 +5411,7 @@ static void vtReset() {
 constexpr uint32_t SSH_STACK = 32768, SSH_STACK_MIN = 24576;   // task stacks must be internal RAM
 constexpr uint32_t SSH_KEEP_FREE = 16384;   // internal RAM left for WiFi after a task starts
 static StreamBufferHandle_t sshRx = nullptr, sshTx = nullptr;
+static volatile bool admAlive = false;  // SSH admin session task running (see admService)
 static volatile bool sshAlive = false;  // client task running
 static volatile bool sshStop = false;   // the screen asks the client task to end
 static char sshHost[64], sshUser[33];
@@ -5871,6 +5889,9 @@ static void vtConnect() {
   if (vtProto == VP_SSH) {
     if (WiFi.status() != WL_CONNECTED) { snprintf(vtMsg, sizeof vtMsg, "No WiFi"); vtStage = VT_SESSION; vtDirty[VT_ROWS] = true; return; }
     if (sshAlive) { snprintf(vtMsg, sizeof vtMsg, "The last SSH session is still closing - try again"); vtStage = VT_SESSION; vtDirty[VT_ROWS] = true; return; }
+    // libssh shares one random generator between sessions without a lock,
+    // so the SSH client and an SSH admin login never run together.
+    if (admAlive) { snprintf(vtMsg, sizeof vtMsg, "An SSH admin login is active - try again later"); vtStage = VT_SESSION; vtDirty[VT_ROWS] = true; return; }
     vtReset();
     vtStage = VT_SESSION;
     vtUp = sshStart();
@@ -5975,6 +5996,7 @@ static void vtService() {
 // proto: the screen asked for (Alt+F8 telnet, Alt+F6 SSH). An open session of
 // the other kind is shown instead; only one VT100 session runs at a time.
 static void enterVt(uint8_t proto) {
+  vtAltF8At = 0;                         // no switch pending from an earlier press
   if (!vtUp && proto != vtProto) {
     vtProto = proto;
     vtStage = 0; vtMsg[0] = 0;
@@ -5989,6 +6011,7 @@ static void enterVt(uint8_t proto) {
 }
 
 static void leaveVt() {
+  vtAltF8At = 0;
   vtMode = false;
   applyFont(false);
   canvas.setBrushColor(Color::Black); canvas.clear();
@@ -6243,7 +6266,6 @@ static void allocBuffers() {
 // ---------------------------------------------------------------------------
 static int admListenFd = -1;
 static int admFd = -1;                   // accepted socket handed to the task
-static volatile bool admAlive = false;
 static volatile bool admPending = false; // a command waits for the main loop
 static volatile bool admReboot = false;
 static uint32_t admRebootAt = 0;
@@ -6395,7 +6417,6 @@ static void admExec(char* line) {
       strlcpy(s->host, argv[2], sizeof s->host);
       s->port = port;
       s->tls = argc >= 5 && !strcmp(argv[4], "tls");
-      if (s->tls) tlsForget(s->host, port);
       saveConns();
       ao("added %d  %s %s:%d%s\n", connCount, s->name, s->host, port, s->tls ? " TLS" : "");
     }
@@ -6496,7 +6517,9 @@ static void admRun(ssh_channel ch, const char* cmd) {
 
 static bool admAuth(ssh_session s) {
   int fails = 0;
-  while (fails < 3) {
+  // Every auth message counts (not only wrong passwords), so an idle or
+  // probing client cannot hold the single session slot for long.
+  for (int msgs = 0; fails < 3 && msgs < 10; msgs++) {
     ssh_message m = ssh_message_get(s);     // NULL on timeout or disconnect
     if (!m) return false;
     if (ssh_message_type(m) == SSH_REQUEST_AUTH && ssh_message_subtype(m) == SSH_AUTH_METHOD_PASSWORD) {
@@ -6611,7 +6634,7 @@ static void admTask(void*) {
     goto end;
   }
   fdOwned = false;
-  { long timeout = 120; ssh_options_set(s, SSH_OPTIONS_TIMEOUT, &timeout); }   // no hanging logins
+  { long timeout = 20; ssh_options_set(s, SSH_OPTIONS_TIMEOUT, &timeout); }    // no hanging logins
   if (ssh_handle_key_exchange(s) != SSH_OK) goto end;
   if (!admAuth(s)) goto end;
   Serial.println("ssh admin: logged in");
@@ -6661,7 +6684,7 @@ static void admService() {
     if (!admOut) { admOutCap = 2048; admOut = (char*)malloc(admOutCap); }
   }
   if (!admDone) admDone = xSemaphoreCreateBinary();
-  if (admAlive || !admOut || !admDone || !sshInit()) { close(c); return; }
+  if (admAlive || sshAlive || !admOut || !admDone || !sshInit()) { close(c); return; }   // one SSH session at a time
   admFd = c; admAlive = true;
   if (!sshSpawn(admTask, "sshd")) { admAlive = false; close(c); }
 }
