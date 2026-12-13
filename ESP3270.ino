@@ -204,6 +204,42 @@ static const uint8_t AID_PF[24] = {
   0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0x4A, 0x4B, 0x4C
 };
 
+// ---- AID key mapping ----
+// The keyboard keys that send an AID, and which AID each one sends. The user
+// can change this in the setup menu (AID key mapping); keyAid[] holds one
+// AIDC_* choice per key and is saved in flash.
+constexpr int AK_COUNT = 33;
+static const char* const AK_NAME[AK_COUNT] = {
+  "F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12",
+  "Shift+F1","Shift+F2","Shift+F3","Shift+F4","Shift+F5","Shift+F6","Shift+F7","Shift+F8","Shift+F9","Shift+F10","Shift+F11","Shift+F12",
+  "PgUp","PgDn","Shift+PgUp","Shift+PgDn","Alt+1","Alt+2","Alt+3","Esc","Right Ctrl"};
+// Choices: 0 nothing, 1 ENTER, 2 CLEAR, 3-5 PA1-PA3, 6-29 PF1-PF24
+constexpr int AIDC_COUNT = 30;
+static const char* const AIDC_NAME[AIDC_COUNT] = {"-","ENTER","CLEAR","PA1","PA2","PA3",
+  "PF1","PF2","PF3","PF4","PF5","PF6","PF7","PF8","PF9","PF10","PF11","PF12","PF13","PF14","PF15","PF16","PF17","PF18","PF19","PF20","PF21","PF22","PF23","PF24"};
+static uint8_t keyAid[AK_COUNT];
+
+// Factory mapping: F1-F12 = PF1-PF12, Shift+F1-F12 = PF13-PF24, PgUp/PgDn =
+// PF7/PF8 (Shift: PF19/PF20), Alt+1-3 = PA1-PA3, Esc = CLEAR, right Ctrl = ENTER.
+static uint8_t aidDefault(int slot) {
+  if (slot < 24) return 6 + slot;
+  switch (slot) {
+    case 24: return 6 + 6;  case 25: return 6 + 7;
+    case 26: return 6 + 18; case 27: return 6 + 19;
+    case 28: return 3; case 29: return 4; case 30: return 5;
+    case 31: return 2;
+    default: return 1;
+  }
+}
+
+static uint8_t aidCode(uint8_t c) {   // choice -> 3270 AID byte
+  switch (c) {
+    case 1: return AID_ENTER; case 2: return AID_CLEAR;
+    case 3: return AID_PA1; case 4: return AID_PA2; case 5: return AID_PA3;
+  }
+  return (c >= 6 && c < AIDC_COUNT) ? AID_PF[c - 6] : AID_NONE;
+}
+
 // 12-bit buffer address code table
 static const uint8_t ADDR12[64] = {
   0x40, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
@@ -354,7 +390,7 @@ static uint32_t netTx = 0;          // bytes sent to the host this session
 static uint32_t netLastRxAt = 0;    // millis() of the last byte received (0 = none yet)
 static bool     netTxFailed = false; // a send was cut short: the session is broken
 // Pop-up windows over the 3270 screen: Alt+F11 session info, Alt+F10 calculator.
-enum { OV_NONE, OV_INFO, OV_CALC, OV_PING };
+enum { OV_NONE, OV_INFO, OV_CALC, OV_PING, OV_AIDS };
 // Alt+F8: full-screen VT100 telnet session beside the 3270 session.
 static bool vtMode = false;          // the VT100 screen is shown
 enum { VP_TELNET, VP_SSH };           // VT100 screen session kinds (Alt+F8 / Alt+F6)
@@ -3252,6 +3288,19 @@ static bool eraseEOF() {
   return true;
 }
 
+// Which AID-key slot (index into keyAid) a key press is, or -1.
+static int keySlot(const VirtualKeyItem& k) {
+  if (k.vk >= VK_F1 && k.vk <= VK_F12) return (int)(k.vk - VK_F1) + (k.SHIFT ? 12 : 0);
+  if (k.vk == VK_PAGEUP) return k.SHIFT ? 26 : 24;
+  if (k.vk == VK_PAGEDOWN) return k.SHIFT ? 27 : 25;
+  if (KALT(k) && k.vk == VK_1) return 28;
+  if (KALT(k) && k.vk == VK_2) return 29;
+  if (KALT(k) && k.vk == VK_3) return 30;
+  if (k.vk == VK_ESCAPE) return 31;
+  if (k.vk == VK_RCTRL) return 32;
+  return -1;
+}
+
 static void handleKey(const VirtualKeyItem& k) {
   if (!k.down) return;
   if (menuMode) { menuKey(k); return; }
@@ -3262,6 +3311,7 @@ static void handleKey(const VirtualKeyItem& k) {
   if (KALT(k) && k.vk == VK_F6) { enterVt(VP_SSH); return; }
   if (KALT(k) && k.vk == VK_F9) { if (overlay == OV_PING) closeOverlay(); else openOverlay(OV_PING); return; }
   if (KALT(k) && k.vk == VK_F11) { if (overlay == OV_INFO) closeOverlay(); else openOverlay(OV_INFO); return; }
+  if (KALT(k) && k.vk == VK_F2) { if (overlay == OV_AIDS) closeOverlay(); else openOverlay(OV_AIDS); return; }
   if (KALT(k) && k.vk == VK_F10) { if (overlay == OV_CALC) closeOverlay(); else openOverlay(OV_CALC); return; }
   if (overlay != OV_NONE) { overlayKey(k); return; }
   cursorOn = true;
@@ -3270,18 +3320,12 @@ static void handleKey(const VirtualKeyItem& k) {
   oiaMsg[0] = 0; markOIA();
 
   bool accepted = false;
-  if (k.vk >= VK_F1 && k.vk <= VK_F12) {
-    int n = (int)k.vk - (int)VK_F1;
-    accepted = sendAID(AID_PF[n + (k.SHIFT ? 12 : 0)]);
-  } else if (KALT(k) && (k.vk == VK_1 || k.vk == VK_2 || k.vk == VK_3)) {
-    accepted = sendAID(k.vk == VK_1 ? AID_PA1 : k.vk == VK_2 ? AID_PA2 : AID_PA3);
+  int slot = keySlot(k);
+  if (slot >= 0) {                       // an AID key: send what the mapping says
+    if (keyAid[slot]) accepted = sendAID(aidCode(keyAid[slot]));
   } else {
     switch (k.vk) {
-      case VK_RCTRL:    accepted = sendAID(AID_ENTER); break;   // only right Ctrl is the 3270 ENTER key
       case VK_RETURN: case VK_KP_ENTER: setCursor(newLinePos()); accepted = true; break;   // New Line
-      case VK_ESCAPE:   accepted = sendAID(AID_CLEAR); break;
-      case VK_PAGEUP:   accepted = sendAID(AID_PF[k.SHIFT ? 18 : 6]); break;
-      case VK_PAGEDOWN: accepted = sendAID(AID_PF[k.SHIFT ? 19 : 7]); break;
       case VK_LEFT:     setCursor(cur - 1); accepted = true; break;
       case VK_RIGHT:    setCursor(cur + 1); accepted = true; break;
       case VK_UP:       setCursor(cur - COLS); accepted = true; break;
@@ -3493,6 +3537,8 @@ static SavedConn saved[MAXCONN];
 static int connCount = 0;
 static int lastConn = -1;   // index of the connection used last (-1 = none yet)
 
+static void saveKeymap() { prefs.putBytes("keymap", keyAid, AK_COUNT); }
+
 static void saveConns() {
   prefs.putUChar("cn", (uint8_t)connCount);
   char k[8];
@@ -3517,6 +3563,9 @@ static void loadConfig() {
   cfgFont = prefs.getUChar("termfont", 1); if (cfgFont > 2) cfgFont = 1;
   cfgAspect = prefs.getUChar("aspect", 0); if (cfgAspect > 2) cfgAspect = 0;
   admLoad();
+  // AID key mapping: the saved table if it is complete and valid, else the factory mapping
+  bool kmOk = prefs.isKey("keymap") && prefs.getBytes("keymap", keyAid, AK_COUNT) == AK_COUNT;
+  for (int i = 0; i < AK_COUNT; i++) if (!kmOk || keyAid[i] >= AIDC_COUNT) keyAid[i] = aidDefault(i);
   cfgAlarm = (prefs.getUChar("alarm", 0) == 1) ? 1 : 0;
   cfgKeyClick = prefs.getBool("keyclick", true);  // older configurations default to ON
   { uint16_t hz = prefs.getUShort("kcfreq", 450); cfgKeyClickHz = (hz >= 100 && hz <= 2000) ? hz : 450; }
@@ -3585,7 +3634,8 @@ static void saveWifiConfig() {
 // ---------------------------------------------------------------------------
 // Menu
 // ---------------------------------------------------------------------------
-enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS };
+enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP };
+static int asel = 0;                // selected key on the AID key mapping screen
 enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT, TG_ADMPW, TG_ADMPW2 };
 static char admPend[64] = "";      // first entry of a new admin password
 constexpr int MAXSCAN = 24, SHOWSCAN = 16;
@@ -3651,9 +3701,9 @@ static void mlineRaw(int row, const char* b, Color fg, Color bg) {
 
 // ---- WiFi scan (non-blocking) ----
 // Fixed entries after the saved connections in the connection menu:
-// 0 add, 1 delete, 2 WiFi, 3-9 settings, 10 SSH admin password, 11 keyboard map
-// (+12 resume, 13 disconnect).
-constexpr int MENU_FIXED = 12;
+// 0 add, 1 delete, 2 WiFi, 3-9 settings, 10 SSH admin password, 11 AID key
+// mapping, 12 keyboard map (+13 resume, 14 disconnect).
+constexpr int MENU_FIXED = 13;
 
 // Thin horizontal separator at the top edge of menu text row 'row'. Rows are
 // taller than the font, so the top pixel line is spacing and the line never
@@ -3694,7 +3744,24 @@ static Color keyFnColor(uint8_t kind) {
 }
 
 // Draw one key cap at pixel (x, y), w x h, with its legend and function centred.
-static void drawKeyCap(int x, int y, int w, int h, const KeyCap& k) {
+// The AID-key slot a key of the keyboard picture stands for, or -1.
+static int capSlot(const KeyCap& k) {
+  if (k.name[0] == 'F' && k.name[1] >= '1' && k.name[1] <= '9') return atoi(k.name + 1) - 1;
+  if (!strcmp(k.name, "PgUp")) return 24;
+  if (!strcmp(k.name, "PgDn")) return 25;
+  if (!strcmp(k.name, "Esc")) return 31;
+  if (k.kind == KF_AID && k.name[0] >= '1' && k.name[0] <= '3' && !k.name[1]) return 28 + (k.name[0] - '1');
+  if (k.kind == KF_AID && !strcmp(k.name, "Ctrl")) return 32;
+  return -1;
+}
+
+static void drawKeyCap(int x, int y, int w, int h, const KeyCap& kc) {
+  KeyCap k = kc;
+  int slot = capSlot(kc);
+  if (slot >= 0) {                       // label from the current AID mapping
+    k.fn = keyAid[slot] ? AIDC_NAME[keyAid[slot]] : "";
+    k.kind = keyAid[slot] ? KF_AID : KF_NONE;
+  }
   canvas.setBrushColor(Color::Black);
   int fh = curFontH;
   canvas.setPenColor(Color::BrightWhite);
@@ -3994,8 +4061,9 @@ static void itemLabel(int i, char* out, size_t n) {
         snprintf(out, n, "[ SSH admin server: on - ssh admin@%s - Enter to change ]", WiFi.localIP().toString().c_str());
       else snprintf(out, n, "[ SSH admin server: on (waiting for WiFi) - Enter to change ]");
       break;
-    case 11: snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
-    case 12: snprintf(out, n, "[ Resume session ]"); break;
+    case 11: snprintf(out, n, "[ AID key mapping - which key sends which AID - Enter to change ]"); break;
+    case 12: snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
+    case 13: snprintf(out, n, "[ Resume session ]"); break;
     default: snprintf(out, n, "[ Disconnect session ]"); break;
   }
 }
@@ -4020,7 +4088,8 @@ static void drawMenu() {
   {
     // Title on the left, the board's own IP address on the right (77 chars + mline's leading space)
     const char* title = mstate == M_CONN || mstate == M_DELCONF ? "TN3270 - Connections" :
-                        mstate == M_KEYS ? "TN3270 - Keyboard map" : "TN3270 - Setup";
+                        mstate == M_KEYS ? "TN3270 - Keyboard map" :
+                        mstate == M_AIDMAP ? "TN3270 - AID key mapping" : "TN3270 - Setup";
     char ipb[32];
     if (wup) snprintf(ipb, sizeof ipb, "Board IP %s", WiFi.localIP().toString().c_str());
     else strlcpy(ipb, "Board IP: no WiFi", sizeof ipb);
@@ -4139,6 +4208,22 @@ static void drawMenu() {
       mline(3, b, Color::BrightWhite);
       mline(MROW_HELP, "Esc: cancel");
       break;
+    case M_AIDMAP: {
+      mline(2, "Which 3270 AID each keyboard key sends (- = nothing)", Color::BrightCyan);
+      static int ascroll = 0;              // first key shown; the list is longer than the screen
+      const int top = 4, vis = MROW_HELP - top;
+      if (asel < ascroll) ascroll = asel;
+      if (asel >= ascroll + vis) ascroll = asel - vis + 1;
+      for (int i = ascroll; i < AK_COUNT && i < ascroll + vis; i++) {
+        snprintf(b, sizeof b, "%-12s  ->  %-6s%s", AK_NAME[i], AIDC_NAME[keyAid[i]],
+                 keyAid[i] == aidDefault(i) ? "" : "   (changed)");
+        bool sel = (i == asel);
+        mline(top + i - ascroll, b, sel ? selFg : Color::White, sel ? selBg : Color::Black);
+      }
+      mline(MROW_HELP, "Up/Down: key   Left/Right/Enter: AID   D: default   R: reset all   Esc: back");
+      msep(top); msep(MROW_HELP);
+      break;
+    }
     case M_DELCONF:
       if (delIdx >= 0 && delIdx < connCount) {
         snprintf(b, sizeof b, "Delete '%s' (%s:%u)?", saved[delIdx].name, saved[delIdx].host, (unsigned)saved[delIdx].port);
@@ -4150,13 +4235,24 @@ static void drawMenu() {
       // Keyboard picture from row 2 down, then the key legend under it.
       int yEnd = drawKeyboardMap(VGA_Y0 + 2 * CELL_H);
       int r = (yEnd - VGA_Y0 + CELL_H - 1) / CELL_H + 1;          // first free text row
-      static const char* legend[] = {
-        "Shift+F1..F12 = PF13..PF24      Shift+PgUp / Shift+PgDn = PF19 / PF20",
-        "Alt+1 / Alt+2 / Alt+3 = PA1 / PA2 / PA3      Esc = CLEAR",
-        "Right Ctrl = ENTER   Enter, keypad Enter = New Line   left Ctrl = RESET",
+      // The first three lines follow the AID key mapping.
+      char l0[80], l1[80], l2[80];
+      bool shiftRange = true;            // Shift+F1..F12 still a run of 12 PF keys?
+      for (int i = 1; i < 12; i++) if (keyAid[12 + i] != keyAid[12] + i) shiftRange = false;
+      if (shiftRange && keyAid[12] >= 6)
+        snprintf(l0, sizeof l0, "Shift+F1..F12 = %s..%s      Shift+PgUp / Shift+PgDn = %s / %s",
+                 AIDC_NAME[keyAid[12]], AIDC_NAME[keyAid[23]], AIDC_NAME[keyAid[26]], AIDC_NAME[keyAid[27]]);
+      else
+        snprintf(l0, sizeof l0, "Shift+F1..F12: changed (see AID key mapping)  Shift+PgUp/PgDn = %s / %s",
+                 AIDC_NAME[keyAid[26]], AIDC_NAME[keyAid[27]]);
+      snprintf(l1, sizeof l1, "Alt+1 / Alt+2 / Alt+3 = %s / %s / %s      Esc = %s",
+               AIDC_NAME[keyAid[28]], AIDC_NAME[keyAid[29]], AIDC_NAME[keyAid[30]], AIDC_NAME[keyAid[31]]);
+      snprintf(l2, sizeof l2, "Right Ctrl = %s   Enter, keypad Enter = New Line   left Ctrl = RESET", AIDC_NAME[keyAid[32]]);
+      const char* legend[] = {
+        l0, l1, l2,
         "Tab / Shift+Tab = next / previous field      Home = first input field",
         "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
-        "Alt+ F6 ssh  F8 telnet  F9 ping  F10 calc  F11 info  F12 setup",
+        "Alt+ F2 AIDs F3 cursor F6 ssh F8 telnet F9 ping F10 calc F11 info F12 setup",
       };
       for (int i = 0; i < 6 && r + i < MROW_HELP; i++) mline(r + i, legend[i], Color::White);
       if (r > 2) msep(r);
@@ -4372,9 +4468,10 @@ static void menuKey(const VirtualKeyItem& k) {
             snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
             break;
           case 10: startText(TG_ADMPW, "New SSH admin password (user 'admin'; leave empty to turn the server off):", "", 63, true); break;
-          case 11: mstate = M_KEYS; break;
-          case 12: closeMenu(); return;
-          case 13: disconnectSession(); break;
+          case 11: mstate = M_AIDMAP; break;
+          case 12: mstate = M_KEYS; break;
+          case 13: closeMenu(); return;
+          case 14: disconnectSession(); break;
         }
       }
       break;
@@ -4440,6 +4537,26 @@ static void menuKey(const VirtualKeyItem& k) {
 
     case M_KEYS:                       // keyboard map: any key goes back
       mstate = M_CONN;
+      break;
+
+    case M_AIDMAP:                     // AID key mapping: changes are saved at once
+      if (k.vk == VK_ESCAPE || hot) mstate = M_CONN;
+      else if (k.vk == VK_UP) asel = (asel + AK_COUNT - 1) % AK_COUNT;
+      else if (k.vk == VK_DOWN) asel = (asel + 1) % AK_COUNT;
+      else if (k.vk == VK_PAGEUP) asel = max(0, asel - 10);
+      else if (k.vk == VK_PAGEDOWN) asel = min(AK_COUNT - 1, asel + 10);
+      else if (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter) {
+        keyAid[asel] = (keyAid[asel] + (k.vk == VK_LEFT ? AIDC_COUNT - 1 : 1)) % AIDC_COUNT;
+        saveKeymap();
+        snprintf(mmsg, sizeof mmsg, "%s now sends %s", AK_NAME[asel], keyAid[asel] ? AIDC_NAME[keyAid[asel]] : "nothing");
+      } else if (k.ASCII == 'd' || k.ASCII == 'D') {
+        keyAid[asel] = aidDefault(asel); saveKeymap();
+        snprintf(mmsg, sizeof mmsg, "%s back to %s", AK_NAME[asel], AIDC_NAME[keyAid[asel]]);
+      } else if (k.ASCII == 'r' || k.ASCII == 'R') {
+        for (int i = 0; i < AK_COUNT; i++) keyAid[i] = aidDefault(i);
+        saveKeymap();
+        snprintf(mmsg, sizeof mmsg, "All AID keys back to the factory mapping");
+      }
       break;
 
     case M_DELCONF:
@@ -5798,6 +5915,73 @@ static void vtKey(const VirtualKeyItem& k) {
   if (seq) vtSendStr(seq);
 }
 
+// ---- AID keypad (Alt+F2) ----
+// All 3270 AID keys as buttons, each with the keyboard key that sends it
+// under its name. Arrow keys choose, Enter sends the AID and closes.
+// Grid: row 0 ENTER CLEAR PA1 PA2 PA3 (cell 5 empty), rows 1-4 PF1-PF24.
+constexpr int AIDG_COLS = 6, AIDG_ROWS = 5;
+static int aidR = 0, aidC = 0;           // selected button
+
+static int aidCell(int r, int c) {       // AIDC_* choice of a grid cell, 0 = empty
+  if (r == 0) return c < 5 ? 1 + c : 0;
+  return 6 + (r - 1) * AIDG_COLS + c;
+}
+
+static const char* aidKeyFor(int choice) {   // first keyboard key that sends it
+  for (int i = 0; i < AK_COUNT; i++) if (keyAid[i] == choice) return AK_NAME[i];
+  return "";
+}
+
+static void drawAids() {
+  const int fh = popFontH, lh = fh + 2;
+  const int bw = 12 * CELL_W, bh = 2 * lh + 4;
+  const int w = AIDG_COLS * bw + 16, h = (fh + 8) + AIDG_ROWS * (bh + 4) + lh + 12;
+  int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
+  int ty = ovFrame(x, y, w, h, "Send a 3270 AID key");
+  for (int r = 0; r < AIDG_ROWS; r++)
+    for (int c = 0; c < AIDG_COLS; c++) {
+      int ch = aidCell(r, c);
+      if (!ch) continue;
+      int bx = x + 8 + c * bw, by = ty + r * (bh + 4), bww = bw - 4;
+      bool sel = (r == aidR && c == aidC);
+      Color bg = sel ? Color::BrightGreen : Color::Black;
+      canvas.setBrushColor(bg);
+      canvas.fillRectangle(bx, by, bx + bww - 1, by + bh - 1);
+      const char* name = AIDC_NAME[ch];
+      char key[12]; strlcpy(key, aidKeyFor(ch), sizeof key);
+      canvas.setPenColor(sel ? Color::Black : Color::BrightWhite);
+      canvas.drawText(bx + (bww - (int)strlen(name) * CELL_W) / 2, by + 2, name);
+      canvas.setPenColor(sel ? Color::Black : Color::Cyan);
+      canvas.drawText(bx + (bww - (int)strlen(key) * CELL_W) / 2, by + 2 + lh, key);
+      canvas.setPenColor(Color::BrightCyan);   // outline last: text backgrounds would cut it
+      canvas.drawRectangle(bx, by, bx + bww - 1, by + bh - 1);
+    }
+  canvas.setBrushColor(Color::Black);
+  canvas.setPenColor(Color::BrightGreen);
+  canvas.drawText(x + 8, ty + AIDG_ROWS * (bh + 4) + 4, "Arrows: choose   Enter: send   Esc or Alt+F2: close");
+}
+
+static void aidsKey(const VirtualKeyItem& k) {
+  if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
+  if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) {
+    uint8_t aid = aidCode(aidCell(aidR, aidC));
+    closeOverlay();                      // show the 3270 screen again, then send
+    if (kbLocked) { inhibit("X SYSTEM"); return; }
+    if (sendAID(aid)) startKeyClick();
+    return;
+  }
+  if (k.vk == VK_LEFT)  aidC = (aidC + AIDG_COLS - 1) % AIDG_COLS;
+  else if (k.vk == VK_RIGHT) aidC = (aidC + 1) % AIDG_COLS;
+  else if (k.vk == VK_UP)    aidR = (aidR + AIDG_ROWS - 1) % AIDG_ROWS;
+  else if (k.vk == VK_DOWN)  aidR = (aidR + 1) % AIDG_ROWS;
+  else return;
+  if (!aidCell(aidR, aidC)) {            // the empty cell next to PA3: step over it
+    if (k.vk == VK_RIGHT) aidC = 0;
+    else aidC = 4;
+  }
+  ovDirty = true;
+}
+
 static void openOverlay(uint8_t which) {
   if (overlay == OV_PING && which != OV_PING) pingStop();
   overlay = which;
@@ -5819,6 +6003,7 @@ static void pingKey(const VirtualKeyItem& k);
 static void overlayKey(const VirtualKeyItem& k) {
   if (overlay == OV_INFO) { closeOverlay(); return; }   // any key closes the info window
   if (overlay == OV_PING) { pingKey(k); return; }
+  if (overlay == OV_AIDS) { aidsKey(k); return; }
   if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
   char c = 0;
   if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) c = '\r';
@@ -5840,7 +6025,8 @@ static void overlayTick() {
   if (overlay == OV_PING && pingNew) ovDirty = true;   // new ping output arrived
   if (!ovDirty) return;
   ovDirty = false; ovLastDraw = now;
-  if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing(); else drawCalc();
+  if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing();
+  else if (overlay == OV_AIDS) drawAids(); else drawCalc();
 }
 
 // PSRAM first, internal RAM as the fallback; zero-filled. A board that has
