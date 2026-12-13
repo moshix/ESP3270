@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.2 (Build66)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.3 (Build67)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.0.2"
+#define ESP3270_VERSION "3.0.3"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -4230,12 +4230,22 @@ constexpr int HD_COL = 7, HD_ROW = 8, HD_W = 66, HD_H = 13;
 constexpr int HD_LBL = HD_COL + 3;      // label column
 constexpr int HD_FLD = HD_LBL + 13;     // first column of a field
 
+// No flashing while typing: the window background and frame are painted only
+// when a pop-up opens or changes shape (hdPainted false). After that each
+// key repaints just its rows, and every row is drawn at a fixed width over
+// the old one, so nothing is first blanked and then drawn again.
+static bool hdPainted = false;
+
 // Text at menu cell (col,row) with its background filled (drawText alone
 // does not paint behind the glyphs).
 static void hdText(int col, int row, const char* t, Color fg, Color bg) {
-  int x = col * CELL_W, y = VGA_Y0 + row * CELL_H;
+  int x = col * CELL_W, y = VGA_Y0 + row * CELL_H, x1 = x + (int)strlen(t) * CELL_W - 1;
   canvas.setBrushColor(bg);
-  canvas.fillRectangle(x, y, x + (int)strlen(t) * CELL_W - 1, y + CELL_H - 1);
+  // Rows are taller than the font: fill only the spacing strips above and
+  // below the glyphs. drawText (FillBackground on) paints the glyph cells
+  // themselves, so the old text is replaced in one step and never blanked.
+  if (glyphOff > 0) canvas.fillRectangle(x, y, x1, y + glyphOff - 1);
+  if (glyphOff + curFontH < CELL_H) canvas.fillRectangle(x, y + glyphOff + curFontH, x1, y + CELL_H - 1);
   canvas.setPenColor(fg);
   canvas.drawText(x, y + glyphOff, t);
 }
@@ -4266,8 +4276,17 @@ static void hdTick(int row, const char* label, bool on, bool focus, const char* 
 static void drawHostDlg() {
   const int x0 = HD_COL * CELL_W, y0 = VGA_Y0 + HD_ROW * CELL_H;
   const int x1 = (HD_COL + HD_W) * CELL_W - 1, y1 = y0 + HD_H * CELL_H - 1;
-  canvas.setBrushColor(Color::Black);
-  canvas.fillRectangle(x0, y0, x1, y1);
+  // The "New cert" row comes and goes with the TLS tick: the window then
+  // changes shape and is painted afresh once.
+  static bool lastCert = false;
+  bool certRow = editIdx >= 0 && pendTls;
+  if (certRow != lastCert) { lastCert = certRow; hdPainted = false; }
+  bool fresh = !hdPainted;
+  if (fresh) {
+    canvas.setBrushColor(Color::Black);
+    canvas.fillRectangle(x0, y0, x1, y1);
+    hdPainted = true;
+  }
   char b[HD_W + 1];
   snprintf(b, sizeof b, " %-*s", HD_W - 1, editIdx >= 0 ? "Edit host" : "Add host");
   hdText(HD_COL, HD_ROW, b, Color::BrightWhite, Color::Blue);
@@ -4276,16 +4295,18 @@ static void drawHostDlg() {
   hdField(HD_ROW + 3, "Host . . . :", pendHost, 40, hfSel == HF_HOST);
   hdField(HD_ROW + 4, "Port . . . :", hfPort, 5, hfSel == HF_PORT);
   hdTick(HD_ROW + 5, "TLS  . . . :", pendTls, hfSel == HF_TLS, "encrypt the connection");
-  if (editIdx >= 0 && pendTls)
+  if (certRow)
     hdTick(HD_ROW + 6, "New cert . :", hfNewCert, hfSel == HF_NEWCERT, "accept a changed host certificate");
 
   bool s = hfSel == HF_SAVE, c = hfSel == HF_CANCEL;
   hdText(HD_FLD, HD_ROW + 8, "[ Save ]", s ? Color::Black : Color::BrightWhite, s ? Color::BrightGreen : Color::Black);
   hdText(HD_FLD + 11, HD_ROW + 8, "[ Cancel ]", c ? Color::Black : Color::BrightWhite, c ? Color::BrightGreen : Color::Black);
-  if (hfErr[0]) hdText(HD_LBL, HD_ROW + 10, hfErr, Color::BrightRed, Color::Black);
-  hdText(HD_LBL, HD_ROW + 11, "Tab/Up/Down: field  Space: tick  Enter: save  Esc: cancel", Color::BrightGreen, Color::Black);
+  // Error line at a fixed width, so a shorter (or no) message wipes the old one.
+  snprintf(b, sizeof b, "%-*s", HD_W - 6, hfErr);
+  hdText(HD_LBL, HD_ROW + 10, b, Color::BrightRed, Color::Black);
+  if (fresh) hdText(HD_LBL, HD_ROW + 11, "Tab/Up/Down: field  Space: tick  Enter: save  Esc: cancel", Color::BrightGreen, Color::Black);
 
-  // Frame last, so no text background cuts through it.
+  // Frame last, so no text background cuts through it (lines only: no flash).
   canvas.setPenColor(Color::White);
   canvas.drawRectangle(x0, y0, x1, y1);
   canvas.drawRectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1);
@@ -4299,8 +4320,11 @@ constexpr int DL_ROW = 5, DL_VIS = 10, DL_H = DL_VIS + 6;   // title, gap, list,
 static void drawDelDlg() {
   const int x0 = HD_COL * CELL_W, y0 = VGA_Y0 + DL_ROW * CELL_H;
   const int x1 = (HD_COL + HD_W) * CELL_W - 1, y1 = y0 + DL_H * CELL_H - 1;
-  canvas.setBrushColor(Color::Black);
-  canvas.fillRectangle(x0, y0, x1, y1);
+  if (!hdPainted) {                      // background only when the window opens
+    canvas.setBrushColor(Color::Black);
+    canvas.fillRectangle(x0, y0, x1, y1);
+    hdPainted = true;
+  }
   char b[HD_W + 1], t[24];
   snprintf(t, sizeof t, "%d of %d", delIdx + 1, connCount);
   snprintf(b, sizeof b, " %-*s%s ", HD_W - 2 - (int)strlen(t), "Delete host", t);
@@ -4321,14 +4345,20 @@ static void drawDelDlg() {
     hdText(HD_LBL, DL_ROW + 2 + i, b, sel ? Color::Black : Color::White, bg);
   }
   // Arrows on the right edge say there is more above / below.
-  if (dscroll > 0) hdText(HD_COL + HD_W - 3, DL_ROW + 2, "^", Color::BrightCyan, Color::Black);
-  if (dscroll + DL_VIS < connCount) hdText(HD_COL + HD_W - 3, DL_ROW + 1 + DL_VIS, "v", Color::BrightCyan, Color::Black);
+  // A blank is drawn where there is no arrow, wiping one shown before.
+  hdText(HD_COL + HD_W - 3, DL_ROW + 2, dscroll > 0 ? "^" : " ", Color::BrightCyan, Color::Black);
+  hdText(HD_COL + HD_W - 3, DL_ROW + 1 + DL_VIS, dscroll + DL_VIS < connCount ? "v" : " ", Color::BrightCyan, Color::Black);
 
+  // Bottom line at a fixed width: the question and the help replace each other.
   if (confirm) {
-    snprintf(b, sizeof b, "Delete '%s'?  Y: delete   N or Esc: no", saved[delIdx].name);
+    char q[64];
+    snprintf(q, sizeof q, "Delete '%s'?  Y: delete   N or Esc: no", saved[delIdx].name);
+    snprintf(b, sizeof b, "%-*s", HD_W - 6, q);
     hdText(HD_LBL, DL_ROW + DL_VIS + 3, b, Color::BrightWhite, Color::Black);
-  } else
-    hdText(HD_LBL, DL_ROW + DL_VIS + 3, "Up/Down PgUp/PgDn: choose   Enter: delete   Esc: close", Color::BrightGreen, Color::Black);
+  } else {
+    snprintf(b, sizeof b, "%-*s", HD_W - 6, "Up/Down PgUp/PgDn: choose   Enter: delete   Esc: close");
+    hdText(HD_LBL, DL_ROW + DL_VIS + 3, b, Color::BrightGreen, Color::Black);
+  }
 
   canvas.setPenColor(Color::White);      // frame last, so no text background cuts it
   canvas.drawRectangle(x0, y0, x1, y1);
@@ -4342,12 +4372,16 @@ static void drawMenu() {
   // Full redraw on a new screen (state change, pop-up opened) or after the
   // layout was reset; the keyboard map draws graphics outside the cache.
   static uint8_t lastState = 0xFF;
-  if (!mcacheValid || mstate != lastState || mstate == M_KEYS) {
+  // The delete list and its question are one window: going between them
+  // must not clear the screen.
+  uint8_t screen = (mstate == M_DELCONF) ? (uint8_t)M_DELDLG : mstate;
+  if (!mcacheValid || screen != lastState || mstate == M_KEYS) {
     canvas.setBrushColor(Color::Black); canvas.clear();
     mcacheValid = false;
+    hdPainted = false;                  // a pop-up on this screen paints its background again
     for (int r = 0; r < MENU_LINES; r++) { mcache[r].used = false; mcache[r].sep = false; }
   }
-  lastState = mstate;
+  lastState = screen;
   memset(mTouched, 0, sizeof mTouched); memset(mRedrawn, 0, sizeof mRedrawn); memset(mSepNow, 0, sizeof mSepNow);
   mDrawing = true;
   bool wup = (WiFi.status() == WL_CONNECTED);
@@ -5082,7 +5116,7 @@ static void allocBuffers();
 // logo, "3481 Control Program" and the copyright line, all in 3483 green.
 // It stays up for BOOT_SPLASH_MS while WiFi connects behind it; keys do not skip it.
 // ---------------------------------------------------------------------------
-constexpr uint32_t BOOT_SPLASH_MS = 5000;
+constexpr uint32_t BOOT_SPLASH_MS = 9000;
 
 // The logo is 43 units wide and 8 stripes high. Each entry is one stripe
 // segment: stripe row, first unit, end unit (exclusive). Measured from a
@@ -5161,7 +5195,7 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.0.2 build 66 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.0.3 build 67 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
