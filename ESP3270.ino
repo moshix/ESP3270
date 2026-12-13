@@ -410,6 +410,7 @@ static void enterVt(uint8_t proto);
 static void leaveVt();
 static void vtService();
 static void vtKey(const VirtualKeyItem& k);
+static void handleKey(const VirtualKeyItem& k);
 static uint8_t overlay = OV_NONE;
 static void openOverlay(uint8_t which);
 static void closeOverlay();
@@ -3319,6 +3320,7 @@ static bool eraseEOF() {
 
 // Which AID-key slot (index into keyAid) a key press is, or -1.
 static int keySlot(const VirtualKeyItem& k) {
+  if (k.vk >= VK_F1 && k.vk <= VK_F12 && KALT(k)) return -1;   // Alt+F keys are never AID keys
   if (k.vk >= VK_F1 && k.vk <= VK_F12) return (int)(k.vk - VK_F1) + (k.SHIFT ? 12 : 0);
   if (k.vk == VK_PAGEUP) return k.SHIFT ? 26 : 24;
   if (k.vk == VK_PAGEDOWN) return k.SHIFT ? 27 : 25;
@@ -3344,6 +3346,7 @@ static void handleKey(const VirtualKeyItem& k) {
   if (KALT(k) && k.vk == VK_F3) { if (overlay == OV_CURSOR) closeOverlay(); else openOverlay(OV_CURSOR); return; }
   if (KALT(k) && k.vk == VK_F10) { if (overlay == OV_CALC) closeOverlay(); else openOverlay(OV_CALC); return; }
   if (overlay != OV_NONE) { overlayKey(k); return; }
+  if (KALT(k) && k.vk >= VK_F1 && k.vk <= VK_F12) return;   // Alt+F key with no feature: ignore, never PFn
   cursorOn = true;
   if (k.vk == VK_LCTRL) { kbLocked = false; insertMode = false; oiaMsg[0] = 0; markOIA(); startKeyClick(); return; }
   if (kbLocked) { inhibit("X SYSTEM"); return; }
@@ -6033,6 +6036,14 @@ static void vtKey(const VirtualKeyItem& k) {
       vtCloseSession();
     } else if (vtUp) vtAltF8At = millis();   // first press: switch after the window unless a second follows
     else leaveVt();                          // no session: nothing to disconnect, switch at once
+    return;
+  }
+  // The other Alt+F keys belong to the terminal, never to the host: Alt+F2,
+  // F3, F9, F10, F11 and F12 switch to the 3270 screen and open their window
+  // or the setup menu there (the telnet/SSH session keeps running); the
+  // unassigned ones (F1, F4, F5, F7) do nothing.
+  if (KALT(k) && k.vk >= VK_F1 && k.vk <= VK_F12) {
+    if (k.vk == VK_F2 || k.vk == VK_F3 || (k.vk >= VK_F9 && k.vk <= VK_F12)) { leaveVt(); handleKey(k); }
     return;
   }
   if (vtStage < VT_SESSION) {            // host / port (/ user) form
