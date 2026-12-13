@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.3 (Build67)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.4 (Build68)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.0.3"
+#define ESP3270_VERSION "3.0.4"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -161,6 +161,39 @@ static const uint16_t HOST_PORT = 3270;             // Hercules CNSLPORT
 class TN3270VGA8Controller : public fabgl::VGA8Controller {
 public:
   void rebuildColorLookup() { updateRGB2PaletteLUT(); }
+
+  // Change the video timing (display aspect) but keep the frame buffer.
+  // setResolution() normally frees the frame buffer and allocates it again,
+  // and FabGL then leaves 40 KB of the largest free block unused for each
+  // piece it takes. At boot that does not matter, but once WiFi, TLS and SSH
+  // hold RAM the new buffer comes back ~100 lines short: the picture shrinks
+  // to a letterbox in the middle of the screen and 4:3 no longer looks 4:3.
+  // All aspect modes are 640x480 inside, so the old buffer fits as it is.
+  void retime(const char* modeline, int w, int h) {
+    m_keepFrame = true;
+    setResolution(modeline, w, h);
+    m_keepFrame = false;
+  }
+
+private:
+  bool m_keepFrame = false;   // inside retime(): free/allocate nothing
+  int  m_keptH = 0;           // lines in the kept frame buffer
+
+  // FabGL's own VGAPalettedController versions of these two are private, so
+  // the normal path repeats what they do (FabGL 1.0.9): the frame buffer
+  // (VGA8: 3 bytes per 8 pixels) plus VGA8_LinesCount DMA line buffers.
+  void freeViewPort() override {
+    if (m_keepFrame && m_viewPort) { m_keptH = m_viewPortHeight; return; }
+    fabgl::VGABaseController::freeViewPort();
+    for (int i = 0; i < VGA8_LinesCount; ++i) { heap_caps_free((void*)m_lines[i]); m_lines[i] = nullptr; }
+  }
+  void allocateViewPort() override {
+    // Still holding the old buffer (freeViewPort skipped it): reuse it, and
+    // say how many lines it really has (setResolution set the request).
+    if (m_keepFrame && m_viewPort && m_keptH > 0) { m_viewPortHeight = m_keptH; return; }
+    fabgl::VGABaseController::allocateViewPort(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL, m_viewPortWidth / 8 * 3);
+    for (int i = 0; i < VGA8_LinesCount; ++i) m_lines[i] = (uint8_t*)heap_caps_malloc(m_viewPortWidth, MALLOC_CAP_DMA);
+  }
 };
 #define VGA_CTRL TN3270VGA8Controller
 // Video timing: standard 640x480@60 Hz (what a 4:3 monitor is calibrated for). The frame
@@ -2676,12 +2709,10 @@ static void applyPalette() {
 
 // Switch the video signal to another aspect, keeping the 640x480 image.
 static void setAspectMode(uint8_t a) {
-  display.setResolution(ASPECT_MODE[a], VGA_VIEW_W, VGA_VIEW_H);
+  display.retime(ASPECT_MODE[a], VGA_VIEW_W, VGA_VIEW_H);   // keeps the frame buffer
   applyPalette();
-  // setResolution() frees and re-allocates the frame buffer. FabGL keeps a
-  // safety margin of internal RAM and silently returns fewer lines when it
-  // cannot get them all (WiFi and SSH now use RAM that was free at boot).
-  // Lay the screens out for the height we really have.
+  // The frame buffer is kept, so the height normally stays what boot got.
+  // Lay the screens out for the height we really have, in case it changed.
   int vh = display.getViewPortHeight();
   if (vh != vpH) {
     Serial.printf("display: viewport now %d lines (was %d)\n", vh, vpH);
@@ -3690,25 +3721,22 @@ static void saveWifiConfig() {
 // ---------------------------------------------------------------------------
 // Menu
 // ---------------------------------------------------------------------------
-enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP, M_HELP, M_HOSTDLG, M_DELDLG };
+// The WiFi window (M_WIFI) also shows "scanning" and "connecting" (M_SCANNING,
+// M_CONNECTING); M_SCAN is the list of networks found. M_PWDLG asks for the
+// admin password before a setting may change; M_ADMDLG sets that password.
+enum { M_CONN, M_WIFI, M_SCAN, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP, M_HELP, M_HOSTDLG, M_DELDLG,
+       M_PWDLG, M_ADMDLG };
 static int asel = 0;                // selected key on the AID key mapping screen
-enum { TG_PASS, TG_SSID, TG_ADMPW, TG_ADMPW2 };
-static char admPend[64] = "";      // first entry of a new admin password
-constexpr int MAXSCAN = 24, SHOWSCAN = 16;
+constexpr int MAXSCAN = 24;
 
 static uint8_t  mstate = M_CONN;
 static int      dscroll = 0;       // first host shown in the delete window
-static int      csel = 0, msel = 0, lsel = 0, editIdx = -1, delIdx = -1;
+static int      csel = 0, lsel = 0, editIdx = -1, delIdx = -1;
 static char     mmsg[72] = "";
 static char     scanSsid[MAXSCAN][33];
 static int      scanRssi[MAXSCAN];
 static bool     scanOpen[MAXSCAN];
 static int      scanCount = 0;
-static char     tbuf[72];
-static int      tlen = 0, tmaxLen = 63;
-static uint8_t  ttarget = TG_PASS;
-static bool     tpass = false, tshow = false;
-static const char* tprompt = "";
 static char     pendSsid[33] = "", pendPass[65] = "";
 static char     pendName[24] = "", pendHost[64] = "";
 static uint16_t pendPort = 3270;
@@ -3747,6 +3775,65 @@ static int hfCheck(const char* name, const char* host, const char* port, int* po
   return -1;
 }
 // END HOST FORM LOGIC
+
+// ---- WiFi, admin password and unlock windows ----
+// BEGIN SETTINGS FORM LOGIC (plain C++, compiled by tests/settings_form_test.sh)
+enum { WF_SSID, WF_PASS, WF_SHOW, WF_CONNECT, WF_SCAN, WF_FORGET, WF_CANCEL, WF_COUNT };   // WiFi window
+enum { AP_NEW, AP_AGAIN, AP_SHOW, AP_SAVE, AP_CANCEL, AP_COUNT };                          // admin password window
+enum { PW_PASS, PW_OK, PW_CANCEL, PW_COUNT };                                              // unlock window
+
+// Next field from 'sel' in direction dir (+1 / -1) in a window of 'count'
+// fields, wrapping around at both ends.
+static int formStep(int sel, int dir, int count) { return (sel + dir + count) % count; }
+
+// WiFi window: -1 if it can connect, otherwise the field to fix and why.
+// WPA/WPA2 passwords are 8-63 characters; empty means an open network.
+static int wfCheck(const char* ssid, const char* pass, const char** err) {
+  if (!ssid[0]) { *err = "Type a network name or choose Scan"; return WF_SSID; }
+  size_t n = strlen(pass);
+  if (n > 0 && n < 8) { *err = "A WiFi password has 8-63 characters"; return WF_PASS; }
+  return -1;
+}
+
+// Admin password window: -1 if it may be saved (both empty = server off),
+// otherwise the field to fix and why.
+static int apCheck(const char* pw, const char* again, const char** err) {
+  if (strcmp(pw, again)) { *err = "The two passwords are not the same"; return AP_AGAIN; }
+  return -1;
+}
+
+// True when a key on the connection list would change a setting, so it
+// needs the admin password first (when one is set). 'fixed' is the item
+// under the cursor counted from the first fixed item ([ Add connection ]);
+// it is negative on a saved host. Moving, connecting, help, the keyboard
+// map, resume and disconnect never need it.
+static bool cfgKey(int fixed, char ascii, bool enter, bool leftRight, bool del) {
+  if (ascii == 'a' || ascii == 'A' || ascii == 'w' || ascii == 'W') return true;   // add host, WiFi
+  if (ascii == 'd' || ascii == 'D' || del) return true;                            // delete host
+  if ((ascii == 'e' || ascii == 'E') && fixed < 0) return true;                    // edit host
+  if (enter) return fixed >= 0 && fixed <= 11;          // add .. AID key mapping
+  if (leftRight) return fixed >= 4 && fixed <= 9;       // font .. display aspect
+  return false;
+}
+// END SETTINGS FORM LOGIC
+
+static int      wfSel = WF_SSID;       // WiFi window: field with the focus
+static bool     wfShow = false;        // show the WiFi password as typed
+static char     wfMsg[61] = "";        // WiFi window message line
+static bool     wfMsgBad = false;      // message is an error (red)
+static int      apSel = AP_NEW;        // admin password window
+static bool     apShow = false;
+static char     apPw[64] = "", apAgain[64] = "", apErr[61] = "";
+static int      pwSel = PW_PASS;       // unlock window
+static bool     pwShow = false;
+static char     pwTry[64] = "", pwErr[61] = "";
+static uint32_t pwWaitUntil = 0;       // after a wrong password keys are ignored until then
+// Settings stay unlocked until the menu closes, so changing several of them
+// asks only once. The key that asked is kept and run again once unlocked.
+static bool     cfgUnlocked = false;
+static VirtualKeyItem gateKey;
+static bool     gateHave = false;
+static bool admCheckPassword(const char* pw);
 
 static int      hfSel = HF_NAME;       // field with the focus
 static char     hfPort[6] = "3270";    // port as typed
@@ -3924,7 +4011,8 @@ static int drawKeyboardMap(int y0) {
 static void scanFailed(const char* why) {
   Serial.printf("WiFi scan failed: %s (heap %u, largest block %u)\n", why,
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-  snprintf(mmsg, sizeof mmsg, "Scan failed: %s (free heap %uK)", why, (unsigned)(ESP.getFreeHeap() / 1024));
+  snprintf(wfMsg, sizeof wfMsg, "Scan failed: %s (free heap %uK)", why, (unsigned)(ESP.getFreeHeap() / 1024));
+  wfMsgBad = true;
   WiFi.scanDelete();
   mstate = M_WIFI; menuDirty = true;
 }
@@ -4040,14 +4128,6 @@ static void collectScan(int n) {
   mstate = M_SCAN; menuDirty = true;
 }
 
-// ---- text entry ----
-static void startText(uint8_t target, const char* prompt, const char* initial, int maxLen, bool password) {
-  ttarget = target; tprompt = prompt; tmaxLen = maxLen; tpass = password; tshow = false;
-  strlcpy(tbuf, initial, sizeof tbuf);
-  tlen = strlen(tbuf);
-  mstate = M_TEXT;
-}
-
 static void beginEdit(int idx) {
   if (idx < 0 && connCount >= MAXCONN) {
     snprintf(mmsg, sizeof mmsg, "Connection list is full (max %d) - delete one first", MAXCONN);
@@ -4089,14 +4169,53 @@ static void openMenu() {
   if (csel < 0) csel = 0;
 }
 
+// ---- WiFi, admin password and unlock windows: opening ----
+// The WiFi window starts with the saved network, so Connect alone retries it.
+static void openWifiDlg() {
+  strlcpy(pendSsid, cfgSsid, sizeof pendSsid);
+  strlcpy(pendPass, cfgPass, sizeof pendPass);
+  wfSel = pendSsid[0] ? WF_CONNECT : WF_SCAN;
+  wfShow = false; wfMsg[0] = 0; wfMsgBad = false;
+  mstate = M_WIFI;
+}
+
+// True while a set admin password still has to be typed before a change.
+static bool cfgLocked() { return admHash[0] && !cfgUnlocked; }
+
+// Ask for the admin password; once it is right, key k runs again.
+static void askUnlock(const VirtualKeyItem& k) {
+  gateKey = k; gateHave = true;
+  memset(pwTry, 0, sizeof pwTry); pwErr[0] = 0;
+  pwSel = PW_PASS; pwShow = false;
+  mstate = M_PWDLG;
+}
+
+// Open the WiFi window from outside the key handler (boot, no WiFi yet):
+// asks for the admin password first, like pressing W on the list.
+static void wifiEntry() {
+  mstate = M_CONN;
+  if (!cfgLocked()) { openWifiDlg(); return; }
+  VirtualKeyItem k; memset(&k, 0, sizeof k);
+  k.vk = VK_w; k.ASCII = 'w'; k.down = true;
+  askUnlock(k);
+}
+
+static void openAdmDlg() {
+  memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain);
+  apErr[0] = 0; apSel = AP_NEW; apShow = false;
+  mstate = M_ADMDLG;
+}
+
 static void openWifiMenu() {
   menuMode = true; menuDirty = true;
   applyFont(true);
-  mstate = M_WIFI; msel = 0;
+  wifiEntry();
 }
 
 static void closeMenu() {
   menuMode = false;
+  cfgUnlocked = false;                  // settings lock again until the password is typed
+  gateHave = false;
   mmsg[0] = 0;
   applyFont(false);
   canvas.setBrushColor(Color::Black); canvas.clear();
@@ -4161,7 +4280,7 @@ static void tlsFree(void* p) { heap_caps_free(p); }
 static void connectTo(int idx) {
   if (!cfgSsid[0]) {
     snprintf(mmsg, sizeof mmsg, "Set up WiFi first");
-    mstate = M_WIFI; msel = 0;
+    wifiEntry();
     return;
   }
   client->stop(); sessionUp = false;
@@ -4365,6 +4484,140 @@ static void drawDelDlg() {
   canvas.drawRectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1);
 }
 
+// ---- WiFi, scan list, unlock and admin password windows ----
+// Same columns as the host window (7..72) and the same no-flash rules:
+// background once when the window opens, then fixed-width rows, frame last.
+static void dlgBack(int row, int h) {
+  if (hdPainted) return;
+  const int x0 = HD_COL * CELL_W, y0 = VGA_Y0 + row * CELL_H;
+  canvas.setBrushColor(Color::Black);
+  canvas.fillRectangle(x0, y0, (HD_COL + HD_W) * CELL_W - 1, y0 + h * CELL_H - 1);
+  hdPainted = true;
+}
+static void dlgFrame(int row, int h) {
+  const int x0 = HD_COL * CELL_W, y0 = VGA_Y0 + row * CELL_H;
+  const int x1 = (HD_COL + HD_W) * CELL_W - 1, y1 = y0 + h * CELL_H - 1;
+  canvas.setPenColor(Color::White);
+  canvas.drawRectangle(x0, y0, x1, y1);
+  canvas.drawRectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1);
+}
+static void dlgTitle(int row, const char* t) {
+  char b[HD_W + 1];
+  snprintf(b, sizeof b, " %-*s", HD_W - 1, t);
+  hdText(HD_COL, row, b, Color::BrightWhite, Color::Blue);
+}
+// One line of text inside the window, padded to the window's text width
+// (HD_W - 6 = 60 columns from column 10, so it ends at column 69).
+static void dlgLine(int row, const char* t, Color fg) {
+  char b[HD_W - 5];
+  snprintf(b, sizeof b, "%-*.*s", HD_W - 6, HD_W - 6, t);
+  hdText(HD_LBL, row, b, fg, Color::Black);
+}
+// A button "[ text ]" at column col; green when it has the focus.
+static void dlgButton(int col, int row, const char* t, bool focus) {
+  hdText(col, row, t, focus ? Color::Black : Color::BrightWhite, focus ? Color::BrightGreen : Color::Black);
+}
+// A password field: '*' for each character unless 'show'.
+static void dlgPwField(int row, const char* label, const char* pw, int width, bool focus, bool show) {
+  char m[64];
+  int n = strlen(pw);
+  if (n > (int)sizeof m - 1) n = sizeof m - 1;
+  for (int i = 0; i < n; i++) m[i] = show ? pw[i] : '*';
+  m[n] = 0;
+  hdField(row, label, m, width, focus);
+}
+
+constexpr int WD_ROW = 7, WD_H = 14;     // WiFi window
+static void drawWifiDlg() {
+  dlgBack(WD_ROW, WD_H);
+  dlgTitle(WD_ROW, "WiFi settings");
+  char b[80];
+  bool wup = (WiFi.status() == WL_CONNECTED);
+  // Status: the saved network and, when connected, address and signal.
+  if (!cfgSsid[0]) snprintf(b, sizeof b, "Saved . . . : none");
+  else snprintf(b, sizeof b, "Saved . . . : %.32s (%s)", cfgSsid, wup ? "connected" : "not connected");
+  dlgLine(WD_ROW + 2, b, Color::BrightCyan);
+  if (wup) snprintf(b, sizeof b, "Address . . : %s   signal %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  else b[0] = 0;
+  dlgLine(WD_ROW + 3, b, Color::BrightCyan);
+
+  bool busy = (mstate != M_WIFI);        // scanning or connecting: fields shown, no focus
+  hdField(WD_ROW + 5, "Network  . :", pendSsid, 32, !busy && wfSel == WF_SSID);
+  dlgPwField(WD_ROW + 6, "Password . :", pendPass, 40, !busy && wfSel == WF_PASS, wfShow);
+  hdTick(WD_ROW + 7, "Show . . . :", wfShow, !busy && wfSel == WF_SHOW, "show the password");
+  // Buttons: columns 23..67, inside the window (7..72).
+  dlgButton(HD_FLD,      WD_ROW + 9, "[ Connect ]", !busy && wfSel == WF_CONNECT);
+  dlgButton(HD_FLD + 13, WD_ROW + 9, "[ Scan ]",    !busy && wfSel == WF_SCAN);
+  dlgButton(HD_FLD + 23, WD_ROW + 9, "[ Forget ]",  !busy && wfSel == WF_FORGET);
+  dlgButton(HD_FLD + 35, WD_ROW + 9, "[ Cancel ]",  !busy && wfSel == WF_CANCEL);
+
+  if (mstate == M_SCANNING)
+    snprintf(b, sizeof b, "Scanning for networks ... %us", (unsigned)((millis() - scanStart) / 1000));
+  else if (mstate == M_CONNECTING)
+    snprintf(b, sizeof b, "Connecting to %.32s ... %us", pendSsid, (unsigned)((millis() - connStart) / 1000));
+  else strlcpy(b, wfMsg, sizeof b);
+  dlgLine(WD_ROW + 11, b, busy ? Color::BrightWhite : wfMsgBad ? Color::BrightRed : Color::BrightGreen);
+  dlgLine(WD_ROW + 12, busy ? "Esc: cancel" : "Tab/Up/Down: field  Enter: choose  F2: show  Esc: back", Color::BrightGreen);
+  dlgFrame(WD_ROW, WD_H);
+}
+
+constexpr int SD_ROW = 4, SD_VIS = 14, SD_H = SD_VIS + 6;   // scan list window
+static int sscroll = 0;                  // first network shown
+static void drawScanDlg() {
+  dlgBack(SD_ROW, SD_H);
+  char b[80], t[24];
+  snprintf(t, sizeof t, "%d found", scanCount);
+  snprintf(b, sizeof b, "WiFi networks%*s", HD_W - 15, t);
+  dlgTitle(SD_ROW, b);
+  if (lsel < sscroll) sscroll = lsel;
+  if (lsel >= sscroll + SD_VIS) sscroll = lsel - SD_VIS + 1;
+  for (int i = 0; i < SD_VIS; i++) {
+    int n = sscroll + i;
+    if (n < scanCount) {
+      // 1 + 32 + 2 + 8 + 2 + 7 = 52 columns from column 10
+      snprintf(b, sizeof b, " %-32.32s  %4d dBm  %-7s", scanSsid[n], scanRssi[n], scanOpen[n] ? "open" : "secured");
+      bool sel = (n == lsel);
+      hdText(HD_LBL, SD_ROW + 2 + i, b, sel ? Color::Black : Color::White, sel ? Color::BrightGreen : Color::Black);
+    } else if (n == 0) {
+      snprintf(b, sizeof b, "No networks found (driver: %d). Router on 2.4 GHz?", scanRaw);
+      dlgLine(SD_ROW + 2, b, Color::BrightRed);
+    }
+  }
+  hdText(HD_COL + HD_W - 3, SD_ROW + 2, sscroll > 0 ? "^" : " ", Color::BrightCyan, Color::Black);
+  hdText(HD_COL + HD_W - 3, SD_ROW + 1 + SD_VIS, sscroll + SD_VIS < scanCount ? "v" : " ", Color::BrightCyan, Color::Black);
+  dlgLine(SD_ROW + SD_VIS + 3, "Up/Down: choose   Enter: use   R: scan again   Esc: back", Color::BrightGreen);
+  dlgFrame(SD_ROW, SD_H);
+}
+
+constexpr int PD_ROW = 9, PD_H = 10;     // unlock window
+static void drawPwDlg() {
+  dlgBack(PD_ROW, PD_H);
+  dlgTitle(PD_ROW, "Admin password");
+  dlgLine(PD_ROW + 2, "Settings are protected: type the admin password.", Color::BrightCyan);
+  dlgPwField(PD_ROW + 4, "Password . :", pwTry, 32, pwSel == PW_PASS, pwShow);
+  dlgButton(HD_FLD,      PD_ROW + 6, "[ OK ]",     pwSel == PW_OK);
+  dlgButton(HD_FLD + 9,  PD_ROW + 6, "[ Cancel ]", pwSel == PW_CANCEL);
+  dlgLine(PD_ROW + 7, pwErr, Color::BrightRed);
+  dlgLine(PD_ROW + 8, "Enter: unlock   F2: show   Esc: cancel", Color::BrightGreen);
+  dlgFrame(PD_ROW, PD_H);
+}
+
+constexpr int AD_ROW = 8, AD_H = 13;     // admin password window
+static void drawAdmDlg() {
+  dlgBack(AD_ROW, AD_H);
+  dlgTitle(AD_ROW, "SSH admin password");
+  dlgLine(AD_ROW + 2, admHash[0] ? "A password is set. Both empty: no password, server off."
+                                 : "User 'admin' on port 22. It also protects these settings.", Color::BrightCyan);
+  dlgPwField(AD_ROW + 4, "New  . . . :", apPw, 32, apSel == AP_NEW, apShow);
+  dlgPwField(AD_ROW + 5, "Again  . . :", apAgain, 32, apSel == AP_AGAIN, apShow);
+  hdTick(AD_ROW + 6, "Show . . . :", apShow, apSel == AP_SHOW, "show the password");
+  dlgButton(HD_FLD,      AD_ROW + 8, "[ Save ]",   apSel == AP_SAVE);
+  dlgButton(HD_FLD + 11, AD_ROW + 8, "[ Cancel ]", apSel == AP_CANCEL);
+  dlgLine(AD_ROW + 10, apErr, Color::BrightRed);
+  dlgLine(AD_ROW + 11, "Tab/Up/Down: field  Space: tick  Enter: save  Esc: cancel", Color::BrightGreen);
+  dlgFrame(AD_ROW, AD_H);
+}
+
 static void drawMenu() {
   menuDirty = false;
   const Color selFg = Color::Black, selBg = Color::BrightGreen;
@@ -4374,7 +4627,9 @@ static void drawMenu() {
   static uint8_t lastState = 0xFF;
   // The delete list and its question are one window: going between them
   // must not clear the screen.
-  uint8_t screen = (mstate == M_DELCONF) ? (uint8_t)M_DELDLG : mstate;
+  // Likewise the WiFi window stays up while it scans or connects.
+  uint8_t screen = (mstate == M_DELCONF) ? (uint8_t)M_DELDLG :
+                   (mstate == M_SCANNING || mstate == M_CONNECTING) ? (uint8_t)M_WIFI : mstate;
   if (!mcacheValid || screen != lastState || mstate == M_KEYS) {
     canvas.setBrushColor(Color::Black); canvas.clear();
     mcacheValid = false;
@@ -4387,10 +4642,10 @@ static void drawMenu() {
   bool wup = (WiFi.status() == WL_CONNECTED);
   {
     // Title on the left, the board's own IP address on the right (77 chars + mline's leading space)
-    const char* title = mstate == M_CONN || mstate == M_DELCONF || mstate == M_HOSTDLG || mstate == M_DELDLG ? "TN3270 - Connections" :
-                        mstate == M_KEYS ? "TN3270 - Keyboard map" :
+    // Every other screen is the connection list, possibly with a pop-up on it.
+    const char* title = mstate == M_KEYS ? "TN3270 - Keyboard map" :
                         mstate == M_AIDMAP ? "TN3270 - AID key mapping" :
-                        mstate == M_HELP ? "TN3270 - Help: Alt+F keys" : "TN3270 - Setup";
+                        mstate == M_HELP ? "TN3270 - Help: Alt+F keys" : "TN3270 - Connections";
     char ipb[32];
     if (wup) snprintf(ipb, sizeof ipb, "Board IP %s", WiFi.localIP().toString().c_str());
     else strlcpy(ipb, "Board IP: no WiFi", sizeof ipb);
@@ -4400,6 +4655,8 @@ static void drawMenu() {
 
   switch (mstate) {
     case M_HOSTDLG:                     // the list stays visible under the pop-ups
+    case M_WIFI: case M_SCAN: case M_SCANNING: case M_CONNECTING:
+    case M_PWDLG: case M_ADMDLG:
     case M_DELDLG:
     case M_DELCONF:
     case M_CONN: {
@@ -4445,62 +4702,6 @@ static void drawMenu() {
       if (help) msep(MROW_HELP);
       break;
     }
-    case M_WIFI: {
-      if (cfgSsid[0]) {
-        snprintf(b, sizeof b, "WiFi : %s  [%s]", cfgSsid, wup ? "connected" : "not connected");
-        mline(2, b, Color::BrightCyan);
-      } else mline(2, "WiFi : not set up", Color::BrightCyan);
-      if (wup) {
-        String ip = WiFi.localIP().toString();
-        snprintf(b, sizeof b, "IP   : %s   signal %d dBm", ip.c_str(), WiFi.RSSI());
-        mline(3, b, Color::BrightCyan);
-      }
-      const char* it[3] = {"Scan for WiFi networks", "Forget saved WiFi network", "Back to connections"};
-      for (int i = 0; i < 3; i++)
-        mline(6 + i, it[i], i == msel ? selFg : Color::White, i == msel ? selBg : Color::Black);
-      mline(MROW_HELP, "Up/Down: select   Enter: choose   Esc: back");
-      msep(5); msep(MROW_HELP);
-      break;
-    }
-    case M_SCAN: {
-      int shown = min(scanCount, SHOWSCAN);
-      mline(2, "Select a network   (R = rescan, Esc = back)", Color::BrightCyan);
-      for (int i = 0; i < shown; i++) {
-        snprintf(b, sizeof b, "%-34s %4d dBm  %s", scanSsid[i], scanRssi[i], scanOpen[i] ? "open" : "secured");
-        mline(4 + i, b, i == lsel ? selFg : Color::White, i == lsel ? selBg : Color::Black);
-      }
-      mline(4 + shown, "<enter SSID manually (hidden network)>",
-            lsel == shown ? selFg : Color::BrightWhite, lsel == shown ? selBg : Color::Black);
-      if (!scanCount) {
-        snprintf(b, sizeof b, "No networks found (driver reported %d, free heap %uK). Router on 2.4 GHz?", scanRaw, (unsigned)(ESP.getFreeHeap() / 1024));
-        mline(3, b, Color::BrightRed);
-      }
-      mline(MROW_HELP, "Up/Down: select   Enter: choose   R: rescan   Esc: back");
-      msep(4); msep(MROW_HELP);
-      break;
-    }
-    case M_TEXT: {
-      mline(2, tprompt, Color::BrightCyan);
-      if (ttarget == TG_PASS) { snprintf(b, sizeof b, "Network: %s", pendSsid); mline(3, b, Color::BrightCyan); }
-      char disp[80]; int n = 0;
-      for (int i = 0; i < tlen && n < 74; i++) disp[n++] = (tpass && !tshow) ? '*' : tbuf[i];
-      disp[n++] = '_'; disp[n] = 0;
-      snprintf(b, sizeof b, "> %s", disp);
-      mline(5, b, Color::BrightGreen);
-      mline(MROW_HELP, tpass ? "Enter: OK   Esc: back   F2: show/hide password" : "Enter: OK   Esc: cancel");
-      msep(5); msep(MROW_HELP);
-      break;
-    }
-    case M_SCANNING:
-      snprintf(b, sizeof b, "Scanning for networks ... %us", (unsigned)((millis() - scanStart) / 1000));
-      mline(3, b, Color::BrightWhite);
-      mline(MROW_HELP, "Esc: cancel");
-      break;
-    case M_CONNECTING:
-      snprintf(b, sizeof b, "Connecting to %s ... %us", pendSsid, (unsigned)((millis() - connStart) / 1000));
-      mline(3, b, Color::BrightWhite);
-      mline(MROW_HELP, "Esc: cancel");
-      break;
     case M_HELP: {
       // Every line stays well inside 79 columns.
       static const char* const help[] = {
@@ -4594,40 +4795,10 @@ static void drawMenu() {
   mcacheValid = true;
   if (mstate == M_HOSTDLG) drawHostDlg();   // pop-ups over the connection list
   if (mstate == M_DELDLG || mstate == M_DELCONF) drawDelDlg();
-}
-
-// ---- text entry finished ----
-static void finishText() {
-  switch (ttarget) {
-    case TG_ADMPW:
-      if (!tlen) {
-        admSetPassword("");
-        snprintf(mmsg, sizeof mmsg, "SSH admin server turned off");
-        mstate = M_CONN;
-        return;
-      }
-      strlcpy(admPend, tbuf, sizeof admPend);
-      startText(TG_ADMPW2, "Type the new SSH admin password again:", "", 63, true);
-      return;
-    case TG_ADMPW2:
-      if (strcmp(admPend, tbuf)) snprintf(mmsg, sizeof mmsg, "The passwords did not match - nothing changed");
-      else {
-        admSetPassword(tbuf);
-        snprintf(mmsg, sizeof mmsg, "SSH admin password set - log in as admin on port 22");
-      }
-      memset(admPend, 0, sizeof admPend); memset(tbuf, 0, sizeof tbuf); tlen = 0;
-      mstate = M_CONN;
-      return;
-    case TG_PASS:
-      strlcpy(pendPass, tbuf, sizeof pendPass);
-      startConnect();
-      break;
-    case TG_SSID:
-      if (!tlen) return;
-      strlcpy(pendSsid, tbuf, sizeof pendSsid);
-      startText(TG_PASS, "Password (leave empty for an open network):", "", 63, true);
-      break;
-  }
+  if (mstate == M_WIFI || mstate == M_SCANNING || mstate == M_CONNECTING) drawWifiDlg();
+  if (mstate == M_SCAN) drawScanDlg();
+  if (mstate == M_PWDLG) drawPwDlg();
+  if (mstate == M_ADMDLG) drawAdmDlg();
 }
 
 // ---- Add / edit host window: keys ----
@@ -4726,6 +4897,152 @@ static void delDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
   else if (enter)               mstate = M_DELCONF;
 }
 
+// ---- WiFi, scan list, unlock and admin password windows: keys ----
+// Typing into a text field: printable characters go at the end, Backspace
+// takes the last one off. Returns true if the key was used.
+static bool fieldType(char* buf, int cap, const VirtualKeyItem& k) {
+  int len = strlen(buf);
+  if (k.vk == VK_BACKSPACE) { if (len) buf[len - 1] = 0; return true; }
+  if (k.CTRL || KALT(k) || k.ASCII < 0x20 || k.ASCII >= 0x7F || len >= cap) return false;
+  buf[len] = k.ASCII; buf[len + 1] = 0;
+  return true;
+}
+
+// Tab / Shift+Tab / Up / Down move between fields. Returns true if moved.
+static bool fieldMove(int* sel, int count, const VirtualKeyItem& k) {
+  if (k.vk == VK_TAB)  { *sel = formStep(*sel, k.SHIFT ? -1 : 1, count); return true; }
+  if (k.vk == VK_UP)   { *sel = formStep(*sel, -1, count); return true; }
+  if (k.vk == VK_DOWN) { *sel = formStep(*sel, 1, count); return true; }
+  return false;
+}
+
+static void wifiDlgConnect() {
+  const char* err;
+  int bad = wfCheck(pendSsid, pendPass, &err);
+  if (bad >= 0) { strlcpy(wfMsg, err, sizeof wfMsg); wfMsgBad = true; wfSel = bad; return; }
+  wfMsg[0] = 0;
+  startConnect();                        // M_CONNECTING; menuTick saves it once connected
+}
+
+static void wifiDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
+  if (mstate == M_SCANNING) {            // only Esc while it scans
+    if (k.vk == VK_ESCAPE || hot) { WiFi.scanDelete(); mstate = M_WIFI; }
+    return;
+  }
+  if (mstate == M_CONNECTING) {          // only Esc while it connects
+    if (k.vk == VK_ESCAPE || hot) {
+      WiFi.disconnect(); netLastTry = 0;
+      mstate = M_WIFI; strlcpy(wfMsg, "Cancelled", sizeof wfMsg); wfMsgBad = false;
+    }
+    return;
+  }
+  wfMsg[0] = 0;
+  if (k.vk == VK_ESCAPE || hot) { mstate = M_CONN; return; }
+  if (k.vk == VK_F2) { wfShow = !wfShow; return; }
+  if (fieldMove(&wfSel, WF_COUNT, k)) return;
+  bool space = (k.ASCII == ' ');
+  bool lr = (k.vk == VK_LEFT || k.vk == VK_RIGHT);
+  // Enter: in a text field it connects; on a button or tick it acts.
+  bool act = enter || (space && wfSel >= WF_SHOW);
+  switch (wfSel) {
+    case WF_SSID: if (enter) wifiDlgConnect(); else fieldType(pendSsid, 32, k); return;
+    case WF_PASS: if (enter) wifiDlgConnect(); else fieldType(pendPass, 63, k); return;
+    case WF_SHOW: if (act || lr) wfShow = !wfShow; return;
+  }
+  if (lr) {                              // Left/Right step along the buttons
+    wfSel = (k.vk == VK_LEFT) ? (wfSel == WF_CONNECT ? WF_CANCEL : wfSel - 1)
+                              : (wfSel == WF_CANCEL ? WF_CONNECT : wfSel + 1);
+    return;
+  }
+  if (!act) return;
+  switch (wfSel) {
+    case WF_CONNECT: wifiDlgConnect(); break;
+    case WF_SCAN:    startScan(); break;
+    case WF_FORGET:
+      cfgSsid[0] = 0; cfgPass[0] = 0; pendSsid[0] = 0; pendPass[0] = 0;
+      prefs.remove("ssid"); prefs.remove("pass");
+      client->stop(); sessionUp = false; sessionWanted = false;
+      WiFi.disconnect();
+      strlcpy(wfMsg, "Saved WiFi network forgotten", sizeof wfMsg); wfMsgBad = false;
+      wfSel = WF_SCAN;
+      break;
+    case WF_CANCEL:  mstate = M_CONN; break;
+  }
+}
+
+static void scanDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
+  if (k.vk == VK_ESCAPE || hot) { mstate = M_WIFI; return; }
+  if (k.ASCII == 'r' || k.ASCII == 'R') { mstate = M_WIFI; startScan(); return; }
+  if (!scanCount) return;
+  if (k.vk == VK_UP)            lsel = (lsel + scanCount - 1) % scanCount;
+  else if (k.vk == VK_DOWN)     lsel = (lsel + 1) % scanCount;
+  else if (k.vk == VK_PAGEUP)   lsel = max(0, lsel - SD_VIS);
+  else if (k.vk == VK_PAGEDOWN) lsel = min(scanCount - 1, lsel + SD_VIS);
+  else if (k.vk == VK_HOME)     lsel = 0;
+  else if (k.vk == VK_END)      lsel = scanCount - 1;
+  else if (enter) {
+    // Back to the WiFi window with this network; the focus goes to the
+    // password, or straight to Connect for an open network.
+    strlcpy(pendSsid, scanSsid[lsel], sizeof pendSsid);
+    pendPass[0] = 0;
+    wfSel = scanOpen[lsel] ? WF_CONNECT : WF_PASS;
+    wfMsg[0] = 0;
+    mstate = M_WIFI;
+  }
+}
+
+static void pwDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
+  if (k.vk == VK_ESCAPE || hot) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = M_CONN; return; }
+  if ((int32_t)(millis() - pwWaitUntil) < 0) return;   // a short wait after a wrong password
+  pwErr[0] = 0;
+  if (k.vk == VK_F2) { pwShow = !pwShow; return; }
+  if (fieldMove(&pwSel, PW_COUNT, k)) return;
+  bool lr = (k.vk == VK_LEFT || k.vk == VK_RIGHT);
+  if (pwSel != PW_PASS && lr) { pwSel = (pwSel == PW_OK) ? PW_CANCEL : PW_OK; return; }
+  bool go = enter || (k.ASCII == ' ' && pwSel != PW_PASS);
+  if (pwSel == PW_PASS && !enter) { fieldType(pwTry, 63, k); return; }
+  if (!go) return;
+  if (pwSel == PW_CANCEL) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = M_CONN; return; }
+  bool ok = admCheckPassword(pwTry);
+  memset(pwTry, 0, sizeof pwTry);
+  if (!ok) {
+    strlcpy(pwErr, "Wrong password", sizeof pwErr);
+    pwSel = PW_PASS;
+    pwWaitUntil = millis() + 1500;       // slows down guessing
+    return;
+  }
+  cfgUnlocked = true;
+  mstate = M_CONN;
+  if (gateHave) { gateHave = false; menuKey(gateKey); }   // now do what was asked
+}
+
+static void admDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
+  if (k.vk == VK_ESCAPE || hot) { memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain); mstate = M_CONN; return; }
+  apErr[0] = 0;
+  if (k.vk == VK_F2) { apShow = !apShow; return; }
+  if (fieldMove(&apSel, AP_COUNT, k)) return;
+  bool space = (k.ASCII == ' ');
+  bool lr = (k.vk == VK_LEFT || k.vk == VK_RIGHT);
+  switch (apSel) {
+    case AP_NEW:   if (!enter) { fieldType(apPw, 63, k); return; } break;
+    case AP_AGAIN: if (!enter) { fieldType(apAgain, 63, k); return; } break;
+    case AP_SHOW:  if (space || lr) { apShow = !apShow; return; } break;
+    case AP_SAVE: case AP_CANCEL:
+      if (lr) { apSel = (apSel == AP_SAVE) ? AP_CANCEL : AP_SAVE; return; }
+      break;
+  }
+  if (!(enter || (space && apSel >= AP_SAVE))) return;
+  if (apSel == AP_CANCEL) { memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain); mstate = M_CONN; return; }
+  const char* err;
+  int bad = apCheck(apPw, apAgain, &err);
+  if (bad >= 0) { strlcpy(apErr, err, sizeof apErr); apSel = bad; return; }
+  admSetPassword(apPw);                  // empty: no password, SSH server off
+  snprintf(mmsg, sizeof mmsg, apPw[0] ? "SSH admin password set - log in as admin on port 22"
+                                      : "Admin password removed - SSH admin server off");
+  memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain);
+  mstate = M_CONN;
+}
+
 // ---- keys ----
 static void menuKey(const VirtualKeyItem& k) {
   menuDirty = true;
@@ -4749,6 +5066,12 @@ static void menuKey(const VirtualKeyItem& k) {
       int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
       if (csel >= total) csel = total - 1;
       if (k.vk == VK_ESCAPE || hot) { if (sessionUp) closeMenu(); return; }
+      // With an admin password set, a key that would change a setting first
+      // asks for the password (once per menu visit), then runs.
+      if (cfgLocked() && cfgKey(csel - connCount, k.ASCII, enter, k.vk == VK_LEFT || k.vk == VK_RIGHT, k.vk == VK_DELETE)) {
+        askUnlock(k);
+        return;
+      }
       if (csel == connCount + 5 && (k.vk == VK_LEFT || k.vk == VK_RIGHT)) {
         adjustVolumePercent(cfgBellVolume, k.vk == VK_RIGHT ? 1 : -1);
         prefs.putUChar("bellv", cfgBellVolume);
@@ -4804,7 +5127,7 @@ static void menuKey(const VirtualKeyItem& k) {
       else if (k.ASCII == 'a' || k.ASCII == 'A') beginEdit(-1);
       else if ((k.ASCII == 'e' || k.ASCII == 'E') && csel < connCount) beginEdit(csel);
       else if (k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') beginDelete(csel < connCount ? csel : 0);
-      else if (k.ASCII == 'w' || k.ASCII == 'W') { mstate = M_WIFI; msel = 0; }
+      else if (k.ASCII == 'w' || k.ASCII == 'W') openWifiDlg();
       else if (k.ASCII == 'k' || k.ASCII == 'K') mstate = M_KEYS;
       else if (k.vk == VK_F1) mstate = M_HELP;
       else if (enter) {
@@ -4814,7 +5137,7 @@ static void menuKey(const VirtualKeyItem& k) {
           case 1:
             beginDelete(0);
             break;
-          case 2: mstate = M_WIFI; msel = 0; break;
+          case 2: openWifiDlg(); break;
           case 3:
             cfgRows = (cfgRows == 24) ? 32 : (cfgRows == 32) ? 43 : 24;
             prefs.putUChar("rows", (uint8_t)cfgRows);
@@ -4841,7 +5164,7 @@ static void menuKey(const VirtualKeyItem& k) {
             prefs.putUChar("kcdur", cfgKeyClickMs);
             snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
             break;
-          case 10: startText(TG_ADMPW, "New SSH admin password (user 'admin'; leave empty to turn the server off):", "", 63, true); break;
+          case 10: openAdmDlg(); break;
           case 11: mstate = M_AIDMAP; break;
           case 12: mstate = M_KEYS; break;
           case 13: closeMenu(); return;
@@ -4851,65 +5174,24 @@ static void menuKey(const VirtualKeyItem& k) {
       break;
     }
 
-    case M_WIFI:
-      if (k.vk == VK_ESCAPE || hot) mstate = M_CONN;
-      else if (k.vk == VK_UP) msel = (msel + 2) % 3;
-      else if (k.vk == VK_DOWN) msel = (msel + 1) % 3;
-      else if (enter) {
-        switch (msel) {
-          case 0: startScan(); break;
-          case 1:
-            cfgSsid[0] = 0; cfgPass[0] = 0;
-            prefs.remove("ssid"); prefs.remove("pass");
-            client->stop(); sessionUp = false; sessionWanted = false;
-            WiFi.disconnect();
-            snprintf(mmsg, sizeof mmsg, "Saved WiFi network forgotten");
-            break;
-          case 2: mstate = M_CONN; break;
-        }
-      }
+    case M_WIFI: case M_SCANNING: case M_CONNECTING:
+      wifiDlgKey(k, enter, hot);
       break;
 
-    case M_SCAN: {
-      int shown = min(scanCount, SHOWSCAN), total = shown + 1;
-      if (k.vk == VK_ESCAPE) mstate = M_WIFI;
-      else if (k.vk == VK_UP) lsel = (lsel + total - 1) % total;
-      else if (k.vk == VK_DOWN) lsel = (lsel + 1) % total;
-      else if (k.ASCII == 'r' || k.ASCII == 'R') startScan();
-      else if (enter) {
-        if (lsel >= shown) startText(TG_SSID, "Network name (SSID):", "", 32, false);
-        else {
-          strlcpy(pendSsid, scanSsid[lsel], sizeof pendSsid);
-          if (scanOpen[lsel]) { pendPass[0] = 0; startConnect(); }
-          else startText(TG_PASS, "Password:", "", 63, true);
-        }
-      }
+    case M_SCAN:
+      scanDlgKey(k, enter, hot);
       break;
-    }
+
+    case M_PWDLG:
+      pwDlgKey(k, enter, hot);
+      break;
+
+    case M_ADMDLG:
+      admDlgKey(k, enter, hot);
+      break;
 
     case M_HOSTDLG:
       hostDlgKey(k, enter, hot);
-      break;
-
-    case M_TEXT:
-      if (k.vk == VK_ESCAPE) mstate = (ttarget == TG_PASS || ttarget == TG_SSID) ? M_SCAN : M_CONN;
-      else if (enter) finishText();
-      else if (k.vk == VK_BACKSPACE) { if (tlen) tbuf[--tlen] = 0; }
-      else if (k.vk == VK_F2 && tpass) tshow = !tshow;
-      else if (!k.CTRL && !KALT(k) && k.ASCII >= 0x20 && k.ASCII < 0x7F && tlen < tmaxLen) {
-        tbuf[tlen++] = k.ASCII; tbuf[tlen] = 0;
-      }
-      break;
-
-    case M_SCANNING:
-      if (k.vk == VK_ESCAPE) { WiFi.scanDelete(); mstate = M_WIFI; }
-      break;
-
-    case M_CONNECTING:
-      if (k.vk == VK_ESCAPE) {
-        WiFi.disconnect(); netLastTry = 0;
-        mstate = M_WIFI; snprintf(mmsg, sizeof mmsg, "Cancelled");
-      }
       break;
 
     case M_KEYS:                       // keyboard map: any key goes back
@@ -5004,9 +5286,10 @@ static void menuTick() {
       if (connCount > 0) autoConnect();   // WiFi is set up: go straight to the last-used (or first) connection
     } else if (el > 20000 || (el > 2500 && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL))) {
       WiFi.disconnect(); netLastTry = 0;
-      if (pendPass[0]) startText(TG_PASS, "Password:", pendPass, 63, true);
-      else mstate = M_SCAN;
-      snprintf(mmsg, sizeof mmsg, "Could not connect - check the password and signal");
+      mstate = M_WIFI;
+      wfSel = pendPass[0] ? WF_PASS : WF_SSID;
+      strlcpy(wfMsg, "Could not connect - check the password and signal", sizeof wfMsg);
+      wfMsgBad = true;
       menuDirty = true;
     } else if (millis() - lastMenuDraw > 500) menuDirty = true;
   }
@@ -5195,7 +5478,7 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.0.3 build 67 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.0.4 build 68 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
