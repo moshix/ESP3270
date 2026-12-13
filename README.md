@@ -19,7 +19,8 @@ Click frequency	100–2000 Hz, 50 Hz steps; default 450 Hz.
 Click duration	2–20 ms, 1 ms steps; default 6 ms.
 Use Left/Right to adjust and hear an immediate preview; Enter also advances frequency and duration. Audio settings are saved.
 5. Keyboard reference
-Enter / Right Ctrl / KP Enter	ENTER
+Right Ctrl	ENTER
+Enter / KP Enter	New Line (first input field of the next line)
 Left Ctrl / Esc	RESET (unlock) / CLEAR
 F1–F12 / Shift+F1–F12	PF1–PF12 / PF13–PF24
 PgUp / PgDn	PF7 / PF8 (Shift: PF19 / PF20)

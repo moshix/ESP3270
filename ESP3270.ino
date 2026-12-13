@@ -54,7 +54,8 @@
  *   - Forget saved WiFi network. WiFi name and password are stored in the board's flash in plain text.
  *
  * KEYBOARD
- *   Enter / Right Ctrl / KP Enter   ENTER            Esc                CLEAR
+ *   Right Ctrl                      ENTER            Esc                CLEAR
+ *   Enter / KP Enter                New Line
  *   Left Ctrl                       RESET (unlock)   F1..F12            PF1..PF12
  *   Shift+F1..F12                   PF13..PF24       PgUp / PgDn        PF7 / PF8
  *   Shift+PgUp / Shift+PgDn         PF19 / PF20      Alt+1 / 2 / 3      PA1 / PA2 / PA3
@@ -2749,6 +2750,22 @@ static int fieldStart(int a) {
   return -1;
 }
 
+// 3270 New Line: the first input (unprotected) position at or after the start
+// of the next row, wrapping round the screen; on an unformatted screen simply
+// the start of the next row. Stays put when the screen has no input field.
+static int newLinePos() {
+  int start = ((cur / COLS) + 1) * COLS % N;
+  int fs = fieldStart(start);
+  if (fs < 0) return start;
+  bool unprot = !(fab[fs] & 0x20);     // protection of the field 'start' is in
+  for (int k = 0; k < N; k++) {
+    int p = (start + k) % N;
+    if (isFA(p)) { unprot = !(fab[p] & 0x20); continue; }
+    if (unprot) return p;
+  }
+  return cur;
+}
+
 // start of next unprotected field at/after 'from' (cell after its FA)
 static int nextUnprot(int from) {
   for (int k = 0; k < N; k++) {
@@ -3260,7 +3277,8 @@ static void handleKey(const VirtualKeyItem& k) {
     accepted = sendAID(k.vk == VK_1 ? AID_PA1 : k.vk == VK_2 ? AID_PA2 : AID_PA3);
   } else {
     switch (k.vk) {
-      case VK_RETURN: case VK_KP_ENTER: case VK_RCTRL: accepted = sendAID(AID_ENTER); break;
+      case VK_RCTRL:    accepted = sendAID(AID_ENTER); break;   // only right Ctrl is the 3270 ENTER key
+      case VK_RETURN: case VK_KP_ENTER: setCursor(newLinePos()); accepted = true; break;   // New Line
       case VK_ESCAPE:   accepted = sendAID(AID_CLEAR); break;
       case VK_PAGEUP:   accepted = sendAID(AID_PF[k.SHIFT ? 18 : 6]); break;
       case VK_PAGEDOWN: accepted = sendAID(AID_PF[k.SHIFT ? 19 : 7]); break;
@@ -3663,7 +3681,7 @@ static const KeyCap KB_R2[] = {
   {6,"\\","",0}};
 static const KeyCap KB_R3[] = {
   {7,"Caps","",0},{4,"A","",0},{4,"S","",0},{4,"D","",0},{4,"F","",0},{4,"G","",0},{4,"H","",0},
-  {4,"J","",0},{4,"K","",0},{4,"L","",0},{4,";","",0},{4,"'","",0},{9,"Enter","ENTER",KF_AID}};
+  {4,"J","",0},{4,"K","",0},{4,"L","",0},{4,";","",0},{4,"'","",0},{9,"Enter","NEWLN",KF_EDIT}};
 static const KeyCap KB_R4[] = {
   {9,"Shift","PF+12",KF_AID},{4,"Z","",0},{4,"X","",0},{4,"C","",0},{4,"V","",0},{4,"B","",0},
   {4,"N","",0},{4,"M","",0},{4,",","",0},{4,".","",0},{4,"/","",0},{11,"Shift","PF+12",KF_AID}};
@@ -4135,7 +4153,7 @@ static void drawMenu() {
       static const char* legend[] = {
         "Shift+F1..F12 = PF13..PF24      Shift+PgUp / Shift+PgDn = PF19 / PF20",
         "Alt+1 / Alt+2 / Alt+3 = PA1 / PA2 / PA3      Esc = CLEAR",
-        "Enter, keypad Enter, right Ctrl = ENTER      left Ctrl = RESET",
+        "Right Ctrl = ENTER   Enter, keypad Enter = New Line   left Ctrl = RESET",
         "Tab / Shift+Tab = next / previous field      Home = first input field",
         "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
         "Alt+ F6 ssh  F8 telnet  F9 ping  F10 calc  F11 info  F12 setup",
