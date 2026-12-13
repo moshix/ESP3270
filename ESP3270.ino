@@ -3672,7 +3672,7 @@ static void saveWifiConfig() {
 // ---------------------------------------------------------------------------
 // Menu
 // ---------------------------------------------------------------------------
-enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP };
+enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP, M_HELP };
 static int asel = 0;                // selected key on the AID key mapping screen
 enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT, TG_CTLS, TG_ADMPW, TG_ADMPW2 };
 static char admPend[64] = "";      // first entry of a new admin password
@@ -4183,7 +4183,8 @@ static void drawMenu() {
     // Title on the left, the board's own IP address on the right (77 chars + mline's leading space)
     const char* title = mstate == M_CONN || mstate == M_DELCONF ? "TN3270 - Connections" :
                         mstate == M_KEYS ? "TN3270 - Keyboard map" :
-                        mstate == M_AIDMAP ? "TN3270 - AID key mapping" : "TN3270 - Setup";
+                        mstate == M_AIDMAP ? "TN3270 - AID key mapping" :
+                        mstate == M_HELP ? "TN3270 - Help: Alt+F keys" : "TN3270 - Setup";
     char ipb[32];
     if (wup) snprintf(ipb, sizeof ipb, "Board IP %s", WiFi.localIP().toString().c_str());
     else strlcpy(ipb, "Board IP: no WiFi", sizeof ipb);
@@ -4234,7 +4235,7 @@ static void drawMenu() {
         bool sel = (i == csel);
         mline(top + i - mscroll, b, sel ? selFg : Color::White, sel ? selBg : Color::Black);
       }
-      if (help) mline(MROW_HELP, "Up/Down Enter Left/Right   A add  E edit  D delete  W WiFi  K keys  Esc");
+      if (help) mline(MROW_HELP, "Up/Down Enter Left/Right  A add  E edit  D delete  W WiFi  K keys  F1 help");
       // Separators: status | connections | add/delete/WiFi | settings | keyboard & session
       msep(top);
       const int groups[3] = {connCount, connCount + 3, connCount + 11};
@@ -4302,6 +4303,28 @@ static void drawMenu() {
       mline(3, b, Color::BrightWhite);
       mline(MROW_HELP, "Esc: cancel");
       break;
+    case M_HELP: {
+      // Every line stays well inside 79 columns.
+      static const char* const help[] = {
+        "Alt+F2    AID keypad: pick any 3270 AID key with the arrows, Enter sends it",
+        "Alt+F3    Cursor: green block or underscore, blinking; dots in input fields",
+        "Alt+F6    SSH client (VT100). Alt+F6 again: back to 3270, twice: close",
+        "Alt+F8    Telnet client (VT100). Alt+F8 again: back to 3270, twice: close",
+        "Alt+F9    Ping a host or IPv4 address. Ctrl+C stops",
+        "Alt+F10   RPN calculator",
+        "Alt+F11   Session information: address, TLS, bytes sent and received",
+        "Alt+F12   This setup menu (also Ctrl+Alt+W)",
+        "",
+        "Right Ctrl = ENTER     Enter = New Line     Left Ctrl = RESET",
+        "F-keys, PgUp/PgDn, Alt+1-3, Esc: AID keys - see AID key mapping (menu)",
+        "The 3270, telnet and SSH sessions keep running behind every window.",
+      };
+      for (int i = 0; i < (int)(sizeof help / sizeof help[0]); i++)
+        mline(3 + i, help[i], i < 8 ? Color::White : Color::BrightCyan);
+      mline(MROW_HELP, "Any key: back");
+      msep(3); msep(MROW_HELP);
+      break;
+    }
     case M_AIDMAP: {
       mline(2, "Which 3270 AID each keyboard key sends (- = nothing)", Color::BrightCyan);
       static int ascroll = 0;              // first key shown; the list is longer than the screen
@@ -4536,6 +4559,7 @@ static void menuKey(const VirtualKeyItem& k) {
       else if ((k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') && csel < connCount) { delIdx = csel; mstate = M_DELCONF; }
       else if (k.ASCII == 'w' || k.ASCII == 'W') { mstate = M_WIFI; msel = 0; }
       else if (k.ASCII == 'k' || k.ASCII == 'K') mstate = M_KEYS;
+      else if (k.vk == VK_F1) mstate = M_HELP;
       else if (enter) {
         if (csel < connCount) { connectTo(csel); return; }
         switch (csel - connCount) {
@@ -4641,6 +4665,10 @@ static void menuKey(const VirtualKeyItem& k) {
       break;
 
     case M_KEYS:                       // keyboard map: any key goes back
+      mstate = M_CONN;
+      break;
+
+    case M_HELP:                       // help screen: any key goes back
       mstate = M_CONN;
       break;
 
