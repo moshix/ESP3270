@@ -1,5 +1,5 @@
 ESP3270
-USER GUIDE  •  Version 3.0 / Build 64  •  by Centar
+USER GUIDE  •  Version 3.0.1 / Build 65  •  by Moshix
 A standalone Wi-Fi TN3270 terminal for Hercules, MVS-TK5 and other TN3270 hosts, using a VGA display and PS/2 keyboard.
 1. Hardware and installation
 TTGO VGA32 v1.2 or v1.4 (both tested), VGA monitor, PS/2 keyboard in port 0; optional speaker or headphones on the audio jack. PSRAM is not required.
@@ -36,7 +36,7 @@ Alt+F1	Drone Picket: a small original shooter game (Left/Right, Space fires, P p
 Alt+F2	AID keypad: choose any AID key with the arrows, Enter sends it
 Alt+F3	Cursor: green block or underscore, blinking or steady; small dots in empty input-field positions
 AID key mapping	Setup menu: choose which AID each F-key, PgUp/PgDn, Alt+1-3, Esc and right Ctrl sends
-TLS	Per saved host ("Use TLS"). The host certificate is remembered on the first connection; a changed certificate is refused until the host is edited and TLS chosen again
+TLS	Per saved host ("Use TLS"). The host certificate is remembered on the first connection; a changed certificate is refused until the host is edited and "New cert" ticked
 SSH admin server	Set a password under "SSH admin server" in the menu, then: ssh admin@<board IP> (type help)
 6. Protocol and troubleshooting
 Advertises IBM-3278-2-E, -3-E or -4-E according to screen size. The 24-row extended identification resolves the tested MVS-TK5 login issue. Some Hercules consoles force 24 rows. Supports TN3270 Telnet binary/EOR, standard read/write commands, structured-field queries and extended colour/highlight attributes.

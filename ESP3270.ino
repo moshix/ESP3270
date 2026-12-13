@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0 (Build64)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.1 (Build65)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.0"
+#define ESP3270_VERSION "3.0.1"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -3690,14 +3690,14 @@ static void saveWifiConfig() {
 // ---------------------------------------------------------------------------
 // Menu
 // ---------------------------------------------------------------------------
-enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP, M_HELP };
+enum { M_CONN, M_WIFI, M_SCAN, M_TEXT, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP, M_HELP, M_HOSTDLG, M_DELDLG };
 static int asel = 0;                // selected key on the AID key mapping screen
-enum { TG_PASS, TG_SSID, TG_CNAME, TG_CHOST, TG_CPORT, TG_CTLS, TG_ADMPW, TG_ADMPW2 };
+enum { TG_PASS, TG_SSID, TG_ADMPW, TG_ADMPW2 };
 static char admPend[64] = "";      // first entry of a new admin password
 constexpr int MAXSCAN = 24, SHOWSCAN = 16;
 
 static uint8_t  mstate = M_CONN;
-static bool     delMode = false;   // picking a connection to delete
+static int      dscroll = 0;       // first host shown in the delete window
 static int      csel = 0, msel = 0, lsel = 0, editIdx = -1, delIdx = -1;
 static char     mmsg[72] = "";
 static char     scanSsid[MAXSCAN][33];
@@ -3713,6 +3713,45 @@ static char     pendSsid[33] = "", pendPass[65] = "";
 static char     pendName[24] = "", pendHost[64] = "";
 static uint16_t pendPort = 3270;
 static bool     pendTls = false;
+
+// ---- Add / edit host pop-up form (M_HOSTDLG) ----
+// One window over the connection list shows every field at once. Text
+// fields are typed into directly; TLS and "New cert" are tick boxes.
+// "New cert" is shown only when editing a saved TLS host: ticking it
+// forgets the remembered certificate, so the next connection accepts and
+// remembers whatever certificate the host shows.
+// BEGIN HOST FORM LOGIC (plain C++, compiled by tests/host_form_test.sh)
+enum { HF_NAME, HF_HOST, HF_PORT, HF_TLS, HF_NEWCERT, HF_SAVE, HF_CANCEL, HF_COUNT };
+
+// Next field from 'sel' in direction dir (+1 / -1), wrapping around and
+// skipping the "New cert" row when it is not shown.
+static int hfStep(int sel, int dir, bool certRow) {
+  do sel = (sel + dir + HF_COUNT) % HF_COUNT;
+  while (sel == HF_NEWCERT && !certRow);
+  return sel;
+}
+
+// Checks the form. Returns -1 if it is fine (port number in *portOut),
+// otherwise the field to fix, with the reason in *err.
+static int hfCheck(const char* name, const char* host, const char* port, int* portOut, const char** err) {
+  if (!name[0]) { *err = "Give the host a name"; return HF_NAME; }
+  if (!host[0]) { *err = "Type a host name or IP address"; return HF_HOST; }
+  int v = 0;
+  for (const char* q = port; *q; q++) {
+    if (*q < '0' || *q > '9') { v = 0; break; }
+    v = v * 10 + (*q - '0');
+    if (v > 65535) break;              // stop before it can overflow
+  }
+  if (v < 1 || v > 65535) { *err = "Port must be 1-65535 (usually 3270)"; return HF_PORT; }
+  *portOut = v;
+  return -1;
+}
+// END HOST FORM LOGIC
+
+static int      hfSel = HF_NAME;       // field with the focus
+static char     hfPort[6] = "3270";    // port as typed
+static bool     hfNewCert = false;     // forget the remembered certificate on save
+static char     hfErr[48] = "";        // why Save was refused (shown in the window)
 static uint32_t connStart = 0, lastMenuDraw = 0;
 static uint32_t scanStart = 0;
 static uint16_t scanDwell = 150;
@@ -4021,7 +4060,9 @@ static void beginEdit(int idx) {
     pendPort = saved[idx].port;
     pendTls = saved[idx].tls;
   } else { pendName[0] = 0; pendHost[0] = 0; pendPort = 3270; pendTls = false; }
-  startText(TG_CNAME, "Connection name:", pendName, 20, false);
+  snprintf(hfPort, sizeof hfPort, "%u", (unsigned)pendPort);
+  hfNewCert = false; hfErr[0] = 0; hfSel = HF_NAME;
+  mstate = M_HOSTDLG;
 }
 
 // ---- WiFi connect from the menu ----
@@ -4106,7 +4147,7 @@ static bool tlsConnect() {
   if (pin == tlsFp) return true;
   tlsClient.stop();
   Serial.printf("tls: certificate of %s:%u changed (now %s) - refused\n", cfgHost, (unsigned)cfgPort, tlsFp);
-  snprintf(tlsErr, sizeof tlsErr, "Cert of %.16s changed - refused (edit host, answer r)", curConnName);
+  snprintf(tlsErr, sizeof tlsErr, "Cert of %.16s changed - refused (edit host, tick New cert)", curConnName);
   return false;
 }
 
@@ -4182,26 +4223,137 @@ static void itemLabel(int i, char* out, size_t n) {
   }
 }
 
+// ---- Add / edit host window ----
+// Drawn in menu text cells over the connection list after the rest of the
+// menu, so it always ends up on top. Columns 7..72: well inside the 79.
+constexpr int HD_COL = 7, HD_ROW = 8, HD_W = 66, HD_H = 13;
+constexpr int HD_LBL = HD_COL + 3;      // label column
+constexpr int HD_FLD = HD_LBL + 13;     // first column of a field
+
+// Text at menu cell (col,row) with its background filled (drawText alone
+// does not paint behind the glyphs).
+static void hdText(int col, int row, const char* t, Color fg, Color bg) {
+  int x = col * CELL_W, y = VGA_Y0 + row * CELL_H;
+  canvas.setBrushColor(bg);
+  canvas.fillRectangle(x, y, x + (int)strlen(t) * CELL_W - 1, y + CELL_H - 1);
+  canvas.setPenColor(fg);
+  canvas.drawText(x, y + glyphOff, t);
+}
+
+// A text field 'width' characters wide. With the focus it shows the end of
+// the text and a '_' cursor (long host names scroll); without, the start.
+static void hdField(int row, const char* label, const char* txt, int width, bool focus) {
+  char b[64];
+  hdText(HD_LBL, row, label, Color::BrightCyan, Color::Black);
+  int len = strlen(txt);
+  if (focus) {
+    int from = len > width ? len - width : 0;   // keep the cursor in view
+    snprintf(b, sizeof b, "%s_", txt + from);
+  } else snprintf(b, sizeof b, "%.*s", width, txt);
+  int n = strlen(b);
+  while (n < width + 1) b[n++] = ' ';           // pad: the field shows its full size
+  b[n] = 0;
+  hdText(HD_FLD, row, b, focus ? Color::Black : Color::BrightWhite, focus ? Color::BrightGreen : Color::Blue);
+}
+
+// A tick box "[X]" / "[ ]" and the text after it.
+static void hdTick(int row, const char* label, bool on, bool focus, const char* what) {
+  hdText(HD_LBL, row, label, Color::BrightCyan, Color::Black);
+  hdText(HD_FLD, row, on ? "[X]" : "[ ]", focus ? Color::Black : Color::BrightWhite, focus ? Color::BrightGreen : Color::Black);
+  hdText(HD_FLD + 4, row, what, Color::White, Color::Black);
+}
+
+static void drawHostDlg() {
+  const int x0 = HD_COL * CELL_W, y0 = VGA_Y0 + HD_ROW * CELL_H;
+  const int x1 = (HD_COL + HD_W) * CELL_W - 1, y1 = y0 + HD_H * CELL_H - 1;
+  canvas.setBrushColor(Color::Black);
+  canvas.fillRectangle(x0, y0, x1, y1);
+  char b[HD_W + 1];
+  snprintf(b, sizeof b, " %-*s", HD_W - 1, editIdx >= 0 ? "Edit host" : "Add host");
+  hdText(HD_COL, HD_ROW, b, Color::BrightWhite, Color::Blue);
+
+  hdField(HD_ROW + 2, "Name . . . :", pendName, 20, hfSel == HF_NAME);
+  hdField(HD_ROW + 3, "Host . . . :", pendHost, 40, hfSel == HF_HOST);
+  hdField(HD_ROW + 4, "Port . . . :", hfPort, 5, hfSel == HF_PORT);
+  hdTick(HD_ROW + 5, "TLS  . . . :", pendTls, hfSel == HF_TLS, "encrypt the connection");
+  if (editIdx >= 0 && pendTls)
+    hdTick(HD_ROW + 6, "New cert . :", hfNewCert, hfSel == HF_NEWCERT, "accept a changed host certificate");
+
+  bool s = hfSel == HF_SAVE, c = hfSel == HF_CANCEL;
+  hdText(HD_FLD, HD_ROW + 8, "[ Save ]", s ? Color::Black : Color::BrightWhite, s ? Color::BrightGreen : Color::Black);
+  hdText(HD_FLD + 11, HD_ROW + 8, "[ Cancel ]", c ? Color::Black : Color::BrightWhite, c ? Color::BrightGreen : Color::Black);
+  if (hfErr[0]) hdText(HD_LBL, HD_ROW + 10, hfErr, Color::BrightRed, Color::Black);
+  hdText(HD_LBL, HD_ROW + 11, "Tab/Up/Down: field  Space: tick  Enter: save  Esc: cancel", Color::BrightGreen, Color::Black);
+
+  // Frame last, so no text background cuts through it.
+  canvas.setPenColor(Color::White);
+  canvas.drawRectangle(x0, y0, x1, y1);
+  canvas.drawRectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1);
+}
+
+// ---- Delete host window ----
+// Lists every saved host; Up/Down/PgUp/PgDn scroll, Enter picks one and the
+// same window then asks for Y. Same columns as the host window (7..72).
+constexpr int DL_ROW = 5, DL_VIS = 10, DL_H = DL_VIS + 6;   // title, gap, list, gap, 2 text rows
+
+static void drawDelDlg() {
+  const int x0 = HD_COL * CELL_W, y0 = VGA_Y0 + DL_ROW * CELL_H;
+  const int x1 = (HD_COL + HD_W) * CELL_W - 1, y1 = y0 + DL_H * CELL_H - 1;
+  canvas.setBrushColor(Color::Black);
+  canvas.fillRectangle(x0, y0, x1, y1);
+  char b[HD_W + 1], t[24];
+  snprintf(t, sizeof t, "%d of %d", delIdx + 1, connCount);
+  snprintf(b, sizeof b, " %-*s%s ", HD_W - 2 - (int)strlen(t), "Delete host", t);
+  hdText(HD_COL, DL_ROW, b, Color::BrightWhite, Color::Blue);
+
+  // Keep the selected host inside the visible part of the list.
+  if (delIdx < dscroll) dscroll = delIdx;
+  if (delIdx >= dscroll + DL_VIS) dscroll = delIdx - DL_VIS + 1;
+  bool confirm = (mstate == M_DELCONF);
+  for (int i = 0; i < DL_VIS && dscroll + i < connCount; i++) {
+    int n = dscroll + i;
+    // 58 characters: name, host:port, TLS mark; column 10 + 58 stays inside the window
+    char hp[72];
+    snprintf(hp, sizeof hp, "%s:%u%s", saved[n].host, (unsigned)saved[n].port, saved[n].tls ? " TLS" : "");
+    snprintf(b, sizeof b, " %-20.20s %-36.36s", saved[n].name, hp);
+    bool sel = (n == delIdx);
+    Color bg = !sel ? Color::Black : confirm ? Color::BrightRed : Color::BrightGreen;
+    hdText(HD_LBL, DL_ROW + 2 + i, b, sel ? Color::Black : Color::White, bg);
+  }
+  // Arrows on the right edge say there is more above / below.
+  if (dscroll > 0) hdText(HD_COL + HD_W - 3, DL_ROW + 2, "^", Color::BrightCyan, Color::Black);
+  if (dscroll + DL_VIS < connCount) hdText(HD_COL + HD_W - 3, DL_ROW + 1 + DL_VIS, "v", Color::BrightCyan, Color::Black);
+
+  if (confirm) {
+    snprintf(b, sizeof b, "Delete '%s'?  Y: delete   N or Esc: no", saved[delIdx].name);
+    hdText(HD_LBL, DL_ROW + DL_VIS + 3, b, Color::BrightWhite, Color::Black);
+  } else
+    hdText(HD_LBL, DL_ROW + DL_VIS + 3, "Up/Down PgUp/PgDn: choose   Enter: delete   Esc: close", Color::BrightGreen, Color::Black);
+
+  canvas.setPenColor(Color::White);      // frame last, so no text background cuts it
+  canvas.drawRectangle(x0, y0, x1, y1);
+  canvas.drawRectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1);
+}
+
 static void drawMenu() {
   menuDirty = false;
   const Color selFg = Color::Black, selBg = Color::BrightGreen;
   char b[110];
-  // Full redraw on a new screen (state change, delete mode) or after the
+  // Full redraw on a new screen (state change, pop-up opened) or after the
   // layout was reset; the keyboard map draws graphics outside the cache.
   static uint8_t lastState = 0xFF;
-  static bool lastDel = false;
-  if (!mcacheValid || mstate != lastState || delMode != lastDel || mstate == M_KEYS) {
+  if (!mcacheValid || mstate != lastState || mstate == M_KEYS) {
     canvas.setBrushColor(Color::Black); canvas.clear();
     mcacheValid = false;
     for (int r = 0; r < MENU_LINES; r++) { mcache[r].used = false; mcache[r].sep = false; }
   }
-  lastState = mstate; lastDel = delMode;
+  lastState = mstate;
   memset(mTouched, 0, sizeof mTouched); memset(mRedrawn, 0, sizeof mRedrawn); memset(mSepNow, 0, sizeof mSepNow);
   mDrawing = true;
   bool wup = (WiFi.status() == WL_CONNECTED);
   {
     // Title on the left, the board's own IP address on the right (77 chars + mline's leading space)
-    const char* title = mstate == M_CONN || mstate == M_DELCONF ? "TN3270 - Connections" :
+    const char* title = mstate == M_CONN || mstate == M_DELCONF || mstate == M_HOSTDLG || mstate == M_DELDLG ? "TN3270 - Connections" :
                         mstate == M_KEYS ? "TN3270 - Keyboard map" :
                         mstate == M_AIDMAP ? "TN3270 - AID key mapping" :
                         mstate == M_HELP ? "TN3270 - Help: Alt+F keys" : "TN3270 - Setup";
@@ -4213,17 +4365,10 @@ static void drawMenu() {
   }
 
   switch (mstate) {
+    case M_HOSTDLG:                     // the list stays visible under the pop-ups
+    case M_DELDLG:
+    case M_DELCONF:
     case M_CONN: {
-      if (delMode) {
-        mline(2, "Select the connection to delete", Color::BrightWhite);
-        for (int i = 0; i < connCount; i++) {
-          itemLabel(i, b, sizeof b);
-          bool sel = (i == csel);
-          mline(6 + i, b, sel ? selFg : Color::White, sel ? selBg : Color::Black);
-        }
-        mline(MROW_HELP, "Up/Down: select   Enter: delete this one   Esc: cancel");
-        break;
-      }
       if (cfgSsid[0]) {
         snprintf(b, sizeof b, "WiFi    : %s  [%s]", cfgSsid, wup ? "connected" : "not connected");
         if (wup) { String ip = WiFi.localIP().toString(); size_t l = strlen(b); snprintf(b + l, sizeof b - l, "  IP %s", ip.c_str()); }
@@ -4303,7 +4448,6 @@ static void drawMenu() {
     case M_TEXT: {
       mline(2, tprompt, Color::BrightCyan);
       if (ttarget == TG_PASS) { snprintf(b, sizeof b, "Network: %s", pendSsid); mline(3, b, Color::BrightCyan); }
-      if (ttarget == TG_CHOST || ttarget == TG_CPORT || ttarget == TG_CTLS) { snprintf(b, sizeof b, "Name: %s", pendName); mline(3, b, Color::BrightCyan); }
       char disp[80]; int n = 0;
       for (int i = 0; i < tlen && n < 74; i++) disp[n++] = (tpass && !tshow) ? '*' : tbuf[i];
       disp[n++] = '_'; disp[n] = 0;
@@ -4362,13 +4506,6 @@ static void drawMenu() {
       msep(top); msep(MROW_HELP);
       break;
     }
-    case M_DELCONF:
-      if (delIdx >= 0 && delIdx < connCount) {
-        snprintf(b, sizeof b, "Delete '%s' (%s:%u)?", saved[delIdx].name, saved[delIdx].host, (unsigned)saved[delIdx].port);
-        mline(3, b, Color::BrightWhite);
-      }
-      mline(5, "Press Y to delete, any other key to cancel.");
-      break;
     case M_KEYS: {
       // Keyboard picture from row 2 down, then the key legend under it.
       int yEnd = drawKeyboardMap(VGA_Y0 + 2 * CELL_H);
@@ -4421,6 +4558,8 @@ static void drawMenu() {
     m.sep = mSepNow[r];
   }
   mcacheValid = true;
+  if (mstate == M_HOSTDLG) drawHostDlg();   // pop-ups over the connection list
+  if (mstate == M_DELDLG || mstate == M_DELCONF) drawDelDlg();
 }
 
 // ---- text entry finished ----
@@ -4454,46 +4593,103 @@ static void finishText() {
       strlcpy(pendSsid, tbuf, sizeof pendSsid);
       startText(TG_PASS, "Password (leave empty for an open network):", "", 63, true);
       break;
-    case TG_CNAME:
-      if (!tlen) return;
-      strlcpy(pendName, tbuf, sizeof pendName);
-      startText(TG_CHOST, "Host (hostname or IP address):", pendHost, 63, false);
-      break;
-    case TG_CHOST: {
-      if (!tlen) return;
-      strlcpy(pendHost, tbuf, sizeof pendHost);
-      char pb[8]; snprintf(pb, sizeof pb, "%u", (unsigned)pendPort);
-      startText(TG_CPORT, "Port (1-65535, usually 3270):", pb, 5, false);
-      break;
-    }
-    case TG_CPORT: {
-      int v = atoi(tbuf);
-      if (v < 1 || v > 65535) { snprintf(mmsg, sizeof mmsg, "Invalid port number"); return; }
-      pendPort = v;
-      startText(TG_CTLS, "TLS? y = yes, n = no, r = yes and accept a new host certificate:", pendTls ? "y" : "n", 1, false);
-      break;
-    }
-    case TG_CTLS: {
-      if (tlen != 1 || !strchr("yYnNrR", tbuf[0])) { snprintf(mmsg, sizeof mmsg, "Type y, n or r"); return; }
-      pendTls = !(tbuf[0] == 'n' || tbuf[0] == 'N');
-      int v = pendPort;
-      // Only r forgets the remembered certificate (the next connection then
-      // trusts and remembers whatever certificate the host shows).
-      bool forget = (tbuf[0] == 'r' || tbuf[0] == 'R');
-      if (forget) tlsForget(pendHost, v);
-      SavedConn* c;
-      if (editIdx >= 0) c = &saved[editIdx];
-      else { c = &saved[connCount++]; csel = connCount - 1; }
-      strlcpy(c->name, pendName, sizeof c->name);
-      strlcpy(c->host, pendHost, sizeof c->host);
-      c->port = v;
-      c->tls = pendTls;
-      saveConns();
-      snprintf(mmsg, sizeof mmsg, "Saved %s%s", c->name, !c->tls ? "" : forget ? " (TLS, certificate forgotten)" : " (TLS)");
-      mstate = M_CONN;
-      break;
-    }
   }
+}
+
+// ---- Add / edit host window: keys ----
+static void hostDlgSave() {
+  int port; const char* err;
+  int bad = hfCheck(pendName, pendHost, hfPort, &port, &err);
+  if (bad >= 0) { strlcpy(hfErr, err, sizeof hfErr); hfSel = bad; return; }
+  if (editIdx < 0 && connCount >= MAXCONN) { strlcpy(hfErr, "Connection list is full", sizeof hfErr); return; }
+  // Only a ticked "New cert" forgets the remembered certificate (the next
+  // connection then trusts and remembers whatever certificate the host shows).
+  bool forget = pendTls && hfNewCert && editIdx >= 0;
+  if (forget) tlsForget(pendHost, port);
+  SavedConn* c;
+  if (editIdx >= 0) c = &saved[editIdx];
+  else { c = &saved[connCount++]; csel = connCount - 1; }
+  strlcpy(c->name, pendName, sizeof c->name);
+  strlcpy(c->host, pendHost, sizeof c->host);
+  c->port = port;
+  c->tls = pendTls;
+  saveConns();
+  snprintf(mmsg, sizeof mmsg, "Saved %s%s", c->name, !c->tls ? "" : forget ? " (TLS, certificate forgotten)" : " (TLS)");
+  mstate = M_CONN;
+}
+
+static void hostDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
+  bool certRow = editIdx >= 0 && pendTls;
+  hfErr[0] = 0;
+  if (k.vk == VK_ESCAPE || hot) { mstate = M_CONN; return; }
+  if (k.vk == VK_TAB)  { hfSel = hfStep(hfSel, k.SHIFT ? -1 : 1, certRow); return; }
+  if (k.vk == VK_UP)   { hfSel = hfStep(hfSel, -1, certRow); return; }
+  if (k.vk == VK_DOWN) { hfSel = hfStep(hfSel, 1, certRow); return; }
+  if (enter) {                           // Enter saves from any field but Cancel
+    if (hfSel == HF_CANCEL) mstate = M_CONN; else hostDlgSave();
+    return;
+  }
+  bool space = (k.ASCII == ' ');
+  bool lr = (k.vk == VK_LEFT || k.vk == VK_RIGHT);
+  switch (hfSel) {
+    case HF_TLS:
+      if (space || lr) { pendTls = !pendTls; if (!pendTls) hfNewCert = false; }
+      return;
+    case HF_NEWCERT:
+      if (space || lr) hfNewCert = !hfNewCert;
+      return;
+    case HF_SAVE: case HF_CANCEL:
+      if (lr) hfSel = (hfSel == HF_SAVE) ? HF_CANCEL : HF_SAVE;
+      else if (space) { if (hfSel == HF_CANCEL) mstate = M_CONN; else hostDlgSave(); }
+      return;
+  }
+  // Text fields: type at the end, Backspace deletes the last character.
+  char* buf = hfSel == HF_NAME ? pendName : hfSel == HF_HOST ? pendHost : hfPort;
+  int cap   = hfSel == HF_NAME ? 20 : hfSel == HF_HOST ? 63 : 5;
+  int len = strlen(buf);
+  if (k.vk == VK_BACKSPACE) { if (len) buf[len - 1] = 0; return; }
+  if (k.CTRL || KALT(k) || k.ASCII < 0x20 || k.ASCII >= 0x7F || len >= cap) return;
+  if (hfSel == HF_PORT && (k.ASCII < '0' || k.ASCII > '9')) return;
+  if (hfSel == HF_HOST && space) return;   // a host name never has spaces
+  buf[len] = k.ASCII; buf[len + 1] = 0;
+}
+
+// ---- Delete host window: keys ----
+static void beginDelete(int idx) {
+  if (connCount == 0) { snprintf(mmsg, sizeof mmsg, "No connections to delete"); return; }
+  delIdx = (idx >= 0 && idx < connCount) ? idx : 0;
+  dscroll = 0;                           // drawDelDlg scrolls to the selection
+  mstate = M_DELDLG;
+}
+
+static void delDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
+  if (mstate == M_DELCONF) {             // asking: only Y deletes
+    if (k.ASCII == 'y' || k.ASCII == 'Y') {
+      if (delIdx >= 0 && delIdx < connCount) {
+        char nm[24]; strlcpy(nm, saved[delIdx].name, sizeof nm);
+        for (int i = delIdx; i < connCount - 1; i++) saved[i] = saved[i + 1];
+        connCount--;
+        saveConns();
+        if (lastConn == delIdx) lastConn = -1; else if (lastConn > delIdx) lastConn--;
+        prefs.putChar("last", (int8_t)lastConn);
+        // Items below the deleted host moved up one: keep the menu cursor on
+        // the same item; if the last host went, step to the one above it.
+        if (csel > delIdx || (csel == delIdx && delIdx == connCount && csel > 0)) csel--;
+        snprintf(mmsg, sizeof mmsg, "Deleted %s", nm);
+      }
+      mstate = M_CONN;
+    } else if (hot) mstate = M_CONN;
+    else if (k.vk == VK_ESCAPE || k.ASCII == 'n' || k.ASCII == 'N') mstate = M_DELDLG;   // back to the list
+    return;
+  }
+  if (k.vk == VK_ESCAPE || hot) { mstate = M_CONN; return; }
+  if (k.vk == VK_UP)            delIdx = (delIdx + connCount - 1) % connCount;
+  else if (k.vk == VK_DOWN)     delIdx = (delIdx + 1) % connCount;
+  else if (k.vk == VK_PAGEUP)   delIdx = max(0, delIdx - DL_VIS);
+  else if (k.vk == VK_PAGEDOWN) delIdx = min(connCount - 1, delIdx + DL_VIS);
+  else if (k.vk == VK_HOME)     delIdx = 0;
+  else if (k.vk == VK_END)      delIdx = connCount - 1;
+  else if (enter)               mstate = M_DELCONF;
 }
 
 // ---- keys ----
@@ -4516,13 +4712,6 @@ static void menuKey(const VirtualKeyItem& k) {
 
   switch (mstate) {
     case M_CONN: {
-      if (delMode) {
-        if (k.vk == VK_ESCAPE || hot) delMode = false;
-        else if (k.vk == VK_UP) csel = (csel + connCount - 1) % connCount;
-        else if (k.vk == VK_DOWN) csel = (csel + 1) % connCount;
-        else if (enter) { delIdx = csel; delMode = false; mstate = M_DELCONF; }
-        break;
-      }
       int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
       if (csel >= total) csel = total - 1;
       if (k.vk == VK_ESCAPE || hot) { if (sessionUp) closeMenu(); return; }
@@ -4580,7 +4769,7 @@ static void menuKey(const VirtualKeyItem& k) {
       else if (k.vk == VK_DOWN) csel = (csel + 1) % total;
       else if (k.ASCII == 'a' || k.ASCII == 'A') beginEdit(-1);
       else if ((k.ASCII == 'e' || k.ASCII == 'E') && csel < connCount) beginEdit(csel);
-      else if ((k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') && csel < connCount) { delIdx = csel; mstate = M_DELCONF; }
+      else if (k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') beginDelete(csel < connCount ? csel : 0);
       else if (k.ASCII == 'w' || k.ASCII == 'W') { mstate = M_WIFI; msel = 0; }
       else if (k.ASCII == 'k' || k.ASCII == 'K') mstate = M_KEYS;
       else if (k.vk == VK_F1) mstate = M_HELP;
@@ -4589,8 +4778,7 @@ static void menuKey(const VirtualKeyItem& k) {
         switch (csel - connCount) {
           case 0: beginEdit(-1); break;
           case 1:
-            if (connCount == 0) snprintf(mmsg, sizeof mmsg, "No connections to delete");
-            else { delMode = true; csel = 0; }
+            beginDelete(0);
             break;
           case 2: mstate = M_WIFI; msel = 0; break;
           case 3:
@@ -4665,14 +4853,16 @@ static void menuKey(const VirtualKeyItem& k) {
       break;
     }
 
+    case M_HOSTDLG:
+      hostDlgKey(k, enter, hot);
+      break;
+
     case M_TEXT:
       if (k.vk == VK_ESCAPE) mstate = (ttarget == TG_PASS || ttarget == TG_SSID) ? M_SCAN : M_CONN;
       else if (enter) finishText();
       else if (k.vk == VK_BACKSPACE) { if (tlen) tbuf[--tlen] = 0; }
       else if (k.vk == VK_F2 && tpass) tshow = !tshow;
       else if (!k.CTRL && !KALT(k) && k.ASCII >= 0x20 && k.ASCII < 0x7F && tlen < tmaxLen) {
-        if (ttarget == TG_CPORT && (k.ASCII < '0' || k.ASCII > '9')) break;
-        if (ttarget == TG_CTLS && !strchr("yYnNrR", k.ASCII)) break;
         tbuf[tlen++] = k.ASCII; tbuf[tlen] = 0;
       }
       break;
@@ -4716,20 +4906,9 @@ static void menuKey(const VirtualKeyItem& k) {
       }
       break;
 
+    case M_DELDLG:
     case M_DELCONF:
-      if (k.ASCII == 'y' || k.ASCII == 'Y') {
-        if (delIdx >= 0 && delIdx < connCount) {
-          for (int i = delIdx; i < connCount - 1; i++) saved[i] = saved[i + 1];
-          connCount--;
-          saveConns();
-          if (lastConn == delIdx) lastConn = -1; else if (lastConn > delIdx) lastConn--;
-          prefs.putChar("last", (int8_t)lastConn);
-          snprintf(mmsg, sizeof mmsg, "Deleted");
-        }
-        mstate = M_CONN;
-      } else if (k.vk == VK_ESCAPE || enter || (k.ASCII >= 0x20 && k.ASCII < 0x7F)) {
-        mstate = M_CONN;
-      }
+      delDlgKey(k, enter, hot);
       break;
   }
 }
@@ -4900,7 +5079,7 @@ static void allocBuffers();
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.0 build 64 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.0.1 build 65 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
@@ -6656,8 +6835,8 @@ static int admPct(const char* v) { int n = atoi(v); return n < 0 ? 0 : n > 100 ?
 // shell must not change the list then (the menu holds an index into it).
 static bool menuEditingHosts() {
   if (!menuMode) return false;
-  if (mstate == M_DELCONF || delMode) return true;
-  return mstate == M_TEXT && (ttarget == TG_CNAME || ttarget == TG_CHOST || ttarget == TG_CPORT || ttarget == TG_CTLS);
+  if (mstate == M_DELCONF || mstate == M_DELDLG) return true;
+  return mstate == M_HOSTDLG;
 }
 
 static void admExec(char* line) {
@@ -6985,7 +7164,7 @@ void loop() {
   }
 
   if (menuMode) {
-    if (mstate == M_CONN || mstate == M_DELCONF) wifiService();   // retry WiFi only on the connection screens (never while scanning / typing a password)
+    if (mstate == M_CONN || mstate == M_DELCONF || mstate == M_DELDLG) wifiService();   // retry WiFi only on the connection screens (never while scanning / typing a password)
     menuTick();
     delay(2);
     return;
