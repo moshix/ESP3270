@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.1 (Build65)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.2 (Build66)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.0.1"
+#define ESP3270_VERSION "3.0.2"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -5076,10 +5076,92 @@ static void hostService() {
 // ---------------------------------------------------------------------------
 static void allocBuffers();
 
+// ---------------------------------------------------------------------------
+// Boot screen
+// Power-on screen in the style of an IBM 3481 display station: the striped
+// logo, "3481 Control Program" and the copyright line, all in 3483 green.
+// It stays up for BOOT_SPLASH_MS while WiFi connects behind it; keys do not skip it.
+// ---------------------------------------------------------------------------
+constexpr uint32_t BOOT_SPLASH_MS = 5000;
+
+// The logo is 43 units wide and 8 stripes high. Each entry is one stripe
+// segment: stripe row, first unit, end unit (exclusive). Measured from a
+// photo of the real screen.
+struct LogoRun { uint8_t row, x0, x1; };
+static const LogoRun LOGO_RUNS[] = {
+  // I
+  {0,0,8},{1,0,8},{2,2,6},{3,2,6},{4,2,6},{5,2,6},{6,0,8},{7,0,8},
+  // B (rows 2 and 5 have the two counters cut out)
+  {0,10,20},{1,10,22},{2,11,15},{2,18,22},{3,11,21},
+  {4,11,21},{5,11,15},{5,18,22},{6,10,22},{7,10,20},
+  // M (the V in the middle narrows towards the bottom)
+  {0,24,30},{0,37,43},{1,24,31},{1,36,43},{2,25,32},{2,35,42},{3,25,33},{3,34,42},
+  {4,25,29},{4,30,37},{4,38,42},{5,25,29},{5,31,36},{5,38,42},
+  {6,24,29},{6,32,35},{6,38,43},{7,24,29},{7,33,34},{7,38,43},
+};
+
+// A small letter in a circle (the (R) and (C) marks): the 8x16 fonts have no
+// such glyphs, so the circle is drawn and the letter put inside in 4x6.
+static void bootCircled(int cx, int cy, int d, const char* letter) {
+  canvas.drawEllipse(cx, cy, d, d);
+  canvas.selectFont(&fabgl::FONT_4x6);
+  canvas.drawText(cx - 1, cy - 3, letter);
+}
+
+static void bootSplash() {
+  const int vw = display.getViewPortWidth(), vh = vpH;
+  const Color g = Color::Green;          // palette entry 2 = 3483 green
+  canvas.setBrushColor(Color::Black);
+  canvas.clear();
+  canvas.setBrushColor(g);
+  // Scale: the logo spans about 54 % of the width, like on the real screen.
+  // Stripe pitch is 7/3 of a unit and a stripe 9/7 of a unit high.
+  const int u = max(4, vw * 54 / 100 / 43);
+  const int pitch = u * 7 / 3, stripe = u * 9 / 7;
+  const int lx = (vw - 43 * u) / 2, ly = vh * 11 / 100;
+  for (const LogoRun& r : LOGO_RUNS) {
+    int y = ly + r.row * pitch;
+    canvas.fillRectangle(lx + r.x0 * u, y, lx + r.x1 * u - 1, y + stripe - 1);
+  }
+  canvas.setPenColor(g);
+  canvas.setBrushColor(Color::Black);
+  bootCircled(lx + 43 * u + u, ly + 7 * pitch + stripe - 3, 9, "R");   // (R) after the M
+
+  // Text in the IBM 3483 font (8x16).
+  static FontInfo f;
+  f = fabgl::FONT_8x16;
+  f.data = ibm3483_16;
+  f.chptr = nullptr;
+  const char* l1 = "3481 Control Program";
+  const char* l2 = "  Copyright IBM Corp. 1989";   // the (C) is drawn in the gap
+  int y1 = vh * 53 / 100, y2 = vh * 74 / 100;
+  int x1 = (vw - (int)strlen(l1) * 8) / 2, x2 = (vw - (int)strlen(l2) * 8) / 2;
+  canvas.selectFont(&f);
+  canvas.drawText(x1, y1, l1);
+  canvas.drawText(x2, y2, l2);
+  bootCircled(x2 + 4, y2 + 8, 11, "c");
+  canvas.drawLine(0, vh - 6, vw - 1, vh - 6);   // rule along the bottom
+  canvas.selectFont(menuFont);           // the menu / terminal set their own font later
+}
+
+// Starts connecting to the saved WiFi network, keeps the boot screen up
+// until it has been shown BOOT_SPLASH_MS, then clears it for the menu or the
+// 3270 screen. wifiService() records the attempt (netLastTry), so the session
+// code afterwards waits on this same attempt instead of starting another.
+static void bootSplashEnd(uint32_t shownAt) {
+  wifiService();                         // WiFi.begin() now, so it connects during the logo
+  while (millis() - shownAt < BOOT_SPLASH_MS) delay(20);
+  VirtualKeyItem item;                   // keys typed during the logo are dropped,
+  while (ps2.keyboard()->getNextVirtualKey(&item, 0)) {}   // not sent to the menu
+  canvas.setBrushColor(Color::Black);
+  canvas.clear();
+  applyFont(true);                       // back to the menu layout and font
+}
+
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.0.1 build 65 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.0.2 build 66 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
@@ -5120,6 +5202,8 @@ void setup() {
                   ROWS, termFontH, termPitch, menuFontH, menuPitch, vgaY0, usableH);
   }
   canvas.setGlyphOptions(GlyphOptions().FillBackground(true));
+  bootSplash();                               // IBM 3481 boot screen while the rest starts
+  uint32_t splashAt = millis();
 
   soundGenerator.attach(&sineWave);          // dedicated bell channel
   soundGenerator.attach(&keyClickWave);      // dedicated key-click channel
@@ -5149,6 +5233,7 @@ void setup() {
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
 
+  bootSplashEnd(splashAt);
   clearBuffer();
   putText(0, 0, "ESP32 TN3270 terminal (IBM-3278-2-E)");
   markAll();
