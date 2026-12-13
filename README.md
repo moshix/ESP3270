@@ -32,6 +32,10 @@ Arrow keys	Move cursor
 Alt+F12 / Ctrl+Alt+W	Open connection menu
 Alt+F6 / Alt+F8	SSH / telnet VT100 screen (once: back to 3270, twice quickly: close)
 Alt+F9 / F10 / F11	Ping / RPN calculator / session info
+Alt+F2	AID keypad: choose any AID key with the arrows, Enter sends it
+Alt+F3	Cursor: green block or underscore, blinking or steady; small dots in empty input-field positions
+AID key mapping	Setup menu: choose which AID each F-key, PgUp/PgDn, Alt+1-3, Esc and right Ctrl sends
+TLS	Per saved host ("Use TLS"). The host certificate is remembered on the first connection; a changed certificate is refused until the host is edited and TLS chosen again
 SSH admin server	Set a password under "SSH admin server" in the menu, then: ssh admin@<board IP> (type help)
 6. Protocol and troubleshooting
 Advertises IBM-3278-2-E, -3-E or -4-E according to screen size. The 24-row extended identification resolves the tested MVS-TK5 login issue. Some Hercules consoles force 24 rows. Supports TN3270 Telnet binary/EOR, standard read/write commands, structured-field queries and extended colour/highlight attributes.

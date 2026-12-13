@@ -402,7 +402,7 @@ static uint32_t netTx = 0;          // bytes sent to the host this session
 static uint32_t netLastRxAt = 0;    // millis() of the last byte received (0 = none yet)
 static bool     netTxFailed = false; // a send was cut short: the session is broken
 // Pop-up windows over the 3270 screen: Alt+F11 session info, Alt+F10 calculator.
-enum { OV_NONE, OV_INFO, OV_CALC, OV_PING, OV_AIDS };
+enum { OV_NONE, OV_INFO, OV_CALC, OV_PING, OV_AIDS, OV_CURSOR };
 // Alt+F8: full-screen VT100 telnet session beside the 3270 session.
 static bool vtMode = false;          // the VT100 screen is shown
 enum { VP_TELNET, VP_SSH };           // VT100 screen session kinds (Alt+F8 / Alt+F6)
@@ -2703,6 +2703,10 @@ static uint8_t cfgKeyClickMs = 6;        // adjustable 2-20 ms; saved
 static uint8_t cfgKeyClickVolume = 100;  // 0-100 percent; saved
 static uint8_t cfgBellVolume = 100;      // 0-100 percent; saved
 static uint8_t cfgAspect = 0;            // display aspect, index into ASPECT_MODE; saved
+// 3270 cursor and input-field look (Alt+F3); saved
+static uint8_t cfgCurShape = 0;          // 0 green block, 1 green underscore
+static bool    cfgCurBlink = true;
+static bool    cfgFieldDots = false;     // mark empty input positions with small dots
 // A new aspect is tried first and kept only if confirmed with Y; otherwise it
 // reverts, so a monitor that can't show the mode never leaves a dark screen.
 static char admSalt[17] = "", admHash[65] = "";   // SSH admin password (hash); empty = server off
@@ -3324,6 +3328,7 @@ static void handleKey(const VirtualKeyItem& k) {
   if (KALT(k) && k.vk == VK_F9) { if (overlay == OV_PING) closeOverlay(); else openOverlay(OV_PING); return; }
   if (KALT(k) && k.vk == VK_F11) { if (overlay == OV_INFO) closeOverlay(); else openOverlay(OV_INFO); return; }
   if (KALT(k) && k.vk == VK_F2) { if (overlay == OV_AIDS) closeOverlay(); else openOverlay(OV_AIDS); return; }
+  if (KALT(k) && k.vk == VK_F3) { if (overlay == OV_CURSOR) closeOverlay(); else openOverlay(OV_CURSOR); return; }
   if (KALT(k) && k.vk == VK_F10) { if (overlay == OV_CALC) closeOverlay(); else openOverlay(OV_CALC); return; }
   if (overlay != OV_NONE) { overlayKey(k); return; }
   cursorOn = true;
@@ -3425,7 +3430,7 @@ static void render() {
 
   const int displayCur = visualCursor(cur);
   char line[COLS + 1];
-  char cch[COLS]; Color cfg[COLS], cbg[COLS]; bool cul[COLS];
+  char cch[COLS]; Color cfg[COLS], cbg[COLS]; bool cul[COLS], cdot[COLS];
   for (int r = 0; r < ROWS; r++) {
     bool dr = dirty[r];
     uint32_t h = 2166136261u;
@@ -3455,7 +3460,12 @@ static void render() {
         ul = false;
         bg = Color::Black;
       }
-      cch[c] = ch; cfg[c] = fg; cbg[c] = bg; cul[c] = ul;
+      // Field dots: an empty (null or blank) position of a visible input field
+      // gets a small dot, so the input fields can be seen on the screen.
+      bool dot = cfgFieldDots && !fa && a < N && !(fattr & 0x20) && ((fattr >> 2) & 3) != 3 &&
+                 (chb[a] == 0 || ch == ' ');
+      cch[c] = ch; cfg[c] = fg; cbg[c] = bg; cul[c] = ul; cdot[c] = dot;
+      h = (h ^ (dot ? 2u : 0u)) * 16777619u;
       h = (h ^ (uint8_t)ch) * 16777619u;
       h = (h ^ (uint8_t)fg) * 16777619u;
       h = (h ^ (uint8_t)bg) * 16777619u;
@@ -3479,16 +3489,27 @@ static void render() {
     }
     flushRun(runX, VGA_Y0 + r * CELL_H, line, runLen, runFg, runBg, runUl);
 
-    // Draw the corrected visual cursor without changing the logical address.
+    // Field dots: one pixel, smaller than a '.', near the bottom of the glyph box.
+    for (int c = 0; c < COLS; c++)
+      if (cdot[c]) {
+        canvas.setPenColor(cfg[c]);
+        canvas.setPixel(c * CELL_W + CELL_W / 2 - 1, VGA_Y0 + r * CELL_H + glyphOff + curFontH - 3);
+      }
+
+    // Cursor (Alt+F3): a green block with the character in black, or a green
+    // underscore under the character. Drawn at the visual cursor position.
     if (cursorOn && displayCur / COLS == r) {
       int c = displayCur % COLS;
       int x = c * CELL_W, y = VGA_Y0 + r * CELL_H;
-      Color fg = cbg[c], bg = cfg[c];
-      if (fg == Color::Black && bg == Color::Black) bg = Color::White;
-      canvas.setBrushColor(bg);
-      canvas.fillRectangle(x, y, x + CELL_W - 1, y + CELL_H - 1);
-      char glyph[2] = {cch[c], 0};
-      flushRun(x, y, glyph, 1, fg, bg, cul[c]);
+      canvas.setBrushColor(Color::BrightGreen);
+      if (cfgCurShape == 0) {
+        canvas.fillRectangle(x, y, x + CELL_W - 1, y + CELL_H - 1);
+        char glyph[2] = {cch[c], 0};
+        flushRun(x, y, glyph, 1, Color::Black, Color::BrightGreen, cul[c]);
+      } else {
+        int uy = y + glyphOff + curFontH - 2;
+        canvas.fillRectangle(x, uy, x + CELL_W - 1, uy + 1);
+      }
     }
   }
 
@@ -3575,6 +3596,9 @@ static void loadConfig() {
   { int r = prefs.getUChar("rows", 32); cfgRows = (r == 24 || r == 32 || r == 43) ? r : 32; }   // default: 32 rows (IBM-3278-3-E)
   cfgFont = prefs.getUChar("termfont", 1); if (cfgFont > 2) cfgFont = 1;
   cfgAspect = prefs.getUChar("aspect", 0); if (cfgAspect > 2) cfgAspect = 0;
+  cfgCurShape = prefs.getUChar("curshape", 0) ? 1 : 0;
+  cfgCurBlink = prefs.getBool("curblink", true);
+  cfgFieldDots = prefs.getBool("fdots", false);
   admLoad();
   // AID key mapping: the saved table if it is complete and valid, else the factory mapping
   bool kmOk = prefs.isKey("keymap") && prefs.getBytes("keymap", keyAid, AK_COUNT) == AK_COUNT;
@@ -6081,6 +6105,42 @@ static void aidsKey(const VirtualKeyItem& k) {
   ovDirty = true;
 }
 
+// ---- cursor and field marking (Alt+F3) ----
+// Three settings, saved at once; the 3270 screen shows them when the window closes.
+static int curSel = 0;
+
+static void drawCursorWin() {
+  const int fh = popFontH, lh = fh + 6, w = 50 * CELL_W, h = (fh + 8) + 3 * lh + 2 * lh + 8;
+  int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
+  int ty = ovFrame(x, y, w, h, "Cursor and input fields");
+  char b[52];
+  for (int i = 0; i < 3; i++) {
+    if (i == 0) snprintf(b, sizeof b, " Cursor shape         : %-12s", cfgCurShape ? "underscore" : "block");
+    if (i == 1) snprintf(b, sizeof b, " Cursor blinking      : %-12s", cfgCurBlink ? "on" : "off");
+    if (i == 2) snprintf(b, sizeof b, " Dots in input fields : %-12s", cfgFieldDots ? "on" : "off");
+    bool sel = (i == curSel);
+    canvas.setBrushColor(sel ? Color::BrightGreen : Color::Black);
+    canvas.setPenColor(sel ? Color::Black : Color::White);
+    canvas.drawText(x + 8, ty + i * lh, b);
+  }
+  canvas.setBrushColor(Color::Black);
+  canvas.setPenColor(Color::BrightGreen);
+  canvas.drawText(x + 8, ty + 3 * lh + 6, "Up/Down: choose   Left/Right/Enter: change");
+  canvas.drawText(x + 8, ty + 4 * lh + 2, "Esc or Alt+F3: close");
+}
+
+static void cursorKey(const VirtualKeyItem& k) {
+  if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
+  if (k.vk == VK_UP) curSel = (curSel + 2) % 3;
+  else if (k.vk == VK_DOWN) curSel = (curSel + 1) % 3;
+  else if (k.vk == VK_LEFT || k.vk == VK_RIGHT || k.vk == VK_RETURN || k.vk == VK_KP_ENTER) {
+    if (curSel == 0) { cfgCurShape ^= 1; prefs.putUChar("curshape", cfgCurShape); }
+    if (curSel == 1) { cfgCurBlink = !cfgCurBlink; prefs.putBool("curblink", cfgCurBlink); }
+    if (curSel == 2) { cfgFieldDots = !cfgFieldDots; prefs.putBool("fdots", cfgFieldDots); }
+  } else return;
+  ovDirty = true;
+}
+
 static void openOverlay(uint8_t which) {
   if (overlay == OV_PING && which != OV_PING) pingStop();
   overlay = which;
@@ -6103,6 +6163,7 @@ static void overlayKey(const VirtualKeyItem& k) {
   if (overlay == OV_INFO) { closeOverlay(); return; }   // any key closes the info window
   if (overlay == OV_PING) { pingKey(k); return; }
   if (overlay == OV_AIDS) { aidsKey(k); return; }
+  if (overlay == OV_CURSOR) { cursorKey(k); return; }
   if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
   char c = 0;
   if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) c = '\r';
@@ -6125,7 +6186,7 @@ static void overlayTick() {
   if (!ovDirty) return;
   ovDirty = false; ovLastDraw = now;
   if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing();
-  else if (overlay == OV_AIDS) drawAids(); else drawCalc();
+  else if (overlay == OV_AIDS) drawAids(); else if (overlay == OV_CURSOR) drawCursorWin(); else drawCalc();
 }
 
 // PSRAM first, internal RAM as the fallback; zero-filled. A board that has
@@ -6607,7 +6668,9 @@ void loop() {
   }
 
   static uint32_t lastBlink = 0;
-  if (millis() - lastBlink > 530) {
+  if (!cfgCurBlink) {                   // steady cursor
+    if (!cursorOn) { cursorOn = true; touch(cur); }
+  } else if (millis() - lastBlink > 530) {
     lastBlink = millis();
     cursorOn = !cursorOn;
     touch(cur); touch(visualCursor(cur));
