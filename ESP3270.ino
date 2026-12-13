@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 2.6 (Build62)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 2.8 (Build63)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -120,7 +120,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "2.6"
+#define ESP3270_VERSION "2.8"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -4598,7 +4598,7 @@ static void allocBuffers();
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 2.6 build 62 ===");
+  Serial.println("\n=== hercules_tn3270 version 2.8 build 63 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
