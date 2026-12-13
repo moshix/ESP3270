@@ -453,6 +453,7 @@ static const FontInfo* menuFont = &fabgl::FONT_8x14; static int menuFontH = 14, 
 // The setup menu uses 33 text lines (a smaller font) so more saved hosts fit.
 // Pop-up windows and the VT100 screen keep the larger 25-line font.
 constexpr int MENU_LINES = 33;
+static bool mcacheValid = false;   // menu line cache is in step with the screen (see MenuRow)
 constexpr int MROW_HELP = MENU_LINES - 3, MROW_MSG = MENU_LINES - 2, MROW_VER = MENU_LINES - 1;
 static const FontInfo* popFont = &fabgl::FONT_8x16; static int popFontH = 16, popPitch = 18;
 
@@ -2563,6 +2564,7 @@ static void layoutFonts() {
 
 // menu = true: font for the setup menus; false: font for the 3270 screen
 static void applyFont(bool menu) {
+  mcacheValid = false;                  // rows move: the menu redraws everything
   CELL_H = menu ? menuPitch : termPitch;
   curFontH = menu ? menuFontH : termFontH;
   glyphOff = (CELL_H - curFontH) / 2;
@@ -3592,9 +3594,33 @@ static uint16_t scanDwell = 150;
 static int      scanStage = 0;      // 0 = first scan, 1 = slower retry, 2 = after restarting the WiFi driver
 static int      scanRaw = 0;
 
+// Menu line cache. drawMenu used to clear the screen and draw every line on
+// each key press, which made the menu (most visibly the blue separator lines)
+// flash while scrolling. Now, while drawMenu runs (mDrawing), mline skips a
+// row whose text and colours are unchanged and msep skips a separator that is
+// already there, so moving the selection repaints just two lines.
+// mcacheValid = false (layout change, screen cleared) forces a full redraw.
+struct MenuRow { char t[COLS + 1]; int8_t fg, bg; bool used, sep; };
+static MenuRow mcache[MENU_LINES];
+static bool mDrawing = false;
+static bool mTouched[MENU_LINES], mRedrawn[MENU_LINES], mSepNow[MENU_LINES];
+
+static void mlineRaw(int row, const char* b, Color fg, Color bg);
+
 static void mline(int row, const char* s, Color fg = Color::White, Color bg = Color::Black) {
   char b[COLS + 1];
   snprintf(b, sizeof b, " %-*s", COLS - 1, s);
+  if (mDrawing && row >= 0 && row < MENU_LINES) {
+    MenuRow& m = mcache[row];
+    mTouched[row] = true;
+    if (mcacheValid && m.used && m.fg == (int8_t)fg && m.bg == (int8_t)bg && !strcmp(m.t, b)) return;
+    strlcpy(m.t, b, sizeof m.t); m.fg = (int8_t)fg; m.bg = (int8_t)bg; m.used = true;
+    mRedrawn[row] = true;               // painting the row also wipes a separator on it
+  }
+  mlineRaw(row, b, fg, bg);
+}
+
+static void mlineRaw(int row, const char* b, Color fg, Color bg) {
   canvas.setPenColor(fg);
   canvas.setBrushColor(bg);
   int y = VGA_Y0 + row * CELL_H;
@@ -3615,6 +3641,10 @@ constexpr int MENU_FIXED = 12;
 // taller than the font, so the top pixel line is spacing and the line never
 // cuts through text. Draw it after the row's text, which fills its own cell.
 static void msep(int row) {
+  if (mDrawing && row >= 0 && row < MENU_LINES) {
+    mSepNow[row] = true;
+    if (mcacheValid && mcache[row].sep && !mRedrawn[row]) return;   // already on screen
+  }
   int y = VGA_Y0 + row * CELL_H;
   canvas.setPenColor(Color::Blue);
   canvas.drawLine(4, y, COLS * CELL_W - 5, y);
@@ -3956,7 +3986,18 @@ static void drawMenu() {
   menuDirty = false;
   const Color selFg = Color::Black, selBg = Color::BrightGreen;
   char b[110];
-  canvas.setBrushColor(Color::Black); canvas.clear();
+  // Full redraw on a new screen (state change, delete mode) or after the
+  // layout was reset; the keyboard map draws graphics outside the cache.
+  static uint8_t lastState = 0xFF;
+  static bool lastDel = false;
+  if (!mcacheValid || mstate != lastState || delMode != lastDel || mstate == M_KEYS) {
+    canvas.setBrushColor(Color::Black); canvas.clear();
+    mcacheValid = false;
+    for (int r = 0; r < MENU_LINES; r++) { mcache[r].used = false; mcache[r].sep = false; }
+  }
+  lastState = mstate; lastDel = delMode;
+  memset(mTouched, 0, sizeof mTouched); memset(mRedrawn, 0, sizeof mRedrawn); memset(mSepNow, 0, sizeof mSepNow);
+  mDrawing = true;
   bool wup = (WiFi.status() == WL_CONNECTED);
   {
     // Title on the left, the board's own IP address on the right (77 chars + mline's leading space)
@@ -4110,6 +4151,24 @@ static void drawMenu() {
   msep(MROW_VER);                                 // version line
   snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version " ESP3270_VERSION); // centred credit and version
   mline(MROW_VER, b, Color::Cyan);
+
+  // Rows drawn last time but not this time are blanked; separators that are
+  // gone are removed by repainting their row; separators on repainted rows
+  // are drawn again.
+  mDrawing = false;
+  for (int r = 0; r < MENU_LINES; r++) {
+    MenuRow& m = mcache[r];
+    bool repaint = false;
+    if (m.used && !mTouched[r]) { m.used = false; repaint = true; }
+    if (m.sep && !mSepNow[r] && !mRedrawn[r]) repaint = true;
+    if (repaint) {
+      if (m.used) mlineRaw(r, m.t, (Color)m.fg, (Color)m.bg);
+      else { canvas.setBrushColor(Color::Black); int y = VGA_Y0 + r * CELL_H; canvas.fillRectangle(0, y, COLS * CELL_W - 1, y + CELL_H - 1); }
+      if (mSepNow[r]) msep(r);
+    } else if (mSepNow[r] && mRedrawn[r]) msep(r);   // row text was painted after its separator
+    m.sep = mSepNow[r];
+  }
+  mcacheValid = true;
 }
 
 // ---- text entry finished ----
