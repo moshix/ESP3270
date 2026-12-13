@@ -1,6 +1,7 @@
 #!/bin/sh
-# Host-side test of the WiFi / admin password / unlock window logic
-# (formStep, wfCheck, apCheck, cfgKey). The code is cut straight out of
+# Host-side test of the WiFi / admin password / unlock window logic and the
+# Setup / Customization screens (formStep, wfCheck, apCheck, hostKeyNeedsPw,
+# setupItemNeedsPw, czNearest, czStep, the CZ layout table). The code is cut straight out of
 # ESP3270.ino between the BEGIN/END SETTINGS FORM LOGIC markers, so the test
 # always runs what the board runs. It also checks that every fixed text the
 # windows print fits their 60-column text area (column 10..69, inside 79).
@@ -38,24 +39,53 @@ int main() {
   CHECK(apCheck("secret", "secreT", &err) == AP_AGAIN);
   CHECK(apCheck("secret", "", &err) == AP_AGAIN);
 
-  // Which keys on the connection list need the admin password
-  CHECK(cfgKey(-3, 'a', false, false, false));            // add host
-  CHECK(cfgKey(5, 'A', false, false, false));
-  CHECK(cfgKey(-1, 'e', false, false, false));            // edit a host
-  CHECK(!cfgKey(2, 'e', false, false, false));            // E off a host does nothing
-  CHECK(cfgKey(-1, 'd', false, false, false));            // delete
-  CHECK(cfgKey(-1, 0, false, false, true));               // Delete key
-  CHECK(cfgKey(0, 'w', false, false, false));             // WiFi
-  CHECK(!cfgKey(-1, 0, true, false, false));              // Enter on a host connects
-  for (int f = 0; f <= 11; f++) CHECK(cfgKey(f, 0, true, false, false));   // add .. AID mapping
-  CHECK(!cfgKey(12, 0, true, false, false));              // keyboard map
-  CHECK(!cfgKey(13, 0, true, false, false));              // resume
-  CHECK(!cfgKey(14, 0, true, false, false));              // disconnect
-  for (int f = 4; f <= 9; f++) CHECK(cfgKey(f, 0, false, true, false));    // Left/Right settings
-  CHECK(!cfgKey(3, 0, false, true, false));
-  CHECK(!cfgKey(-1, 0, false, true, false));
-  CHECK(!cfgKey(-1, 'k', false, false, false));           // keyboard map, help: view only
-  CHECK(!cfgKey(2, 0, false, false, false));              // Up/Down etc.
+  // Which keys need the admin password
+  CHECK(hostKeyNeedsPw('a', false, false));               // add, even with no hosts
+  CHECK(hostKeyNeedsPw('A', false, true));
+  CHECK(hostKeyNeedsPw('e', false, true));                // edit a host
+  CHECK(!hostKeyNeedsPw('e', false, false));              // nothing to edit
+  CHECK(hostKeyNeedsPw('d', false, true));                // delete
+  CHECK(hostKeyNeedsPw(0, true, true));                   // Delete key
+  CHECK(!hostKeyNeedsPw(0, false, true));                 // Enter, arrows: connect / move
+  CHECK(!hostKeyNeedsPw('w', false, true));               // WiFi is in Setup now
+  CHECK(setupItemNeedsPw(SU_WIFI) && setupItemNeedsPw(SU_PASSWORD) && setupItemNeedsPw(SU_AIDMAP));
+  CHECK(!setupItemNeedsPw(SU_DISPLAY) && !setupItemNeedsPw(SU_SOUND));   // only SPACEBAR changes there
+  CHECK(!setupItemNeedsPw(SU_KEYS) && !setupItemNeedsPw(SU_HELP) && !setupItemNeedsPw(SU_HOSTS));
+  CHECK(!setupItemNeedsPw(SU_RESUME) && !setupItemNeedsPw(SU_DISCONNECT));
+
+  // Nearest choice for saved values that are not one of the choices
+  CHECK(czNearest(100, CZ_VOL, 5) == 4);
+  CHECK(czNearest(60, CZ_VOL, 5) == 2);
+  CHECK(czNearest(0, CZ_VOL, 5) == 0);
+  CHECK(czNearest(450, CZ_HZ, 5) == 1);
+  CHECK(czNearest(100, CZ_HZ, 5) == 0);
+  CHECK(czNearest(1900, CZ_HZ, 5) == 4);
+  CHECK(czNearest(6, CZ_MS, 5) == 2);
+  CHECK(czNearest(13, CZ_MS, 5) == 3);
+
+  // Cursor moves skip headings and stay on their page
+  CHECK(czFirst(0) == CZ_ROWS && czFirst(1) == CZ_ALARM);
+  CHECK(czStep(CZ_ASPECT, 1) == CZ_CURSHAPE);             // over the "Cursor" heading
+  CHECK(czStep(CZ_CURSHAPE, -1) == CZ_ASPECT);
+  CHECK(czStep(CZ_CURBLINK, 1) == CZ_FLDDOTS);
+  CHECK(czStep(CZ_FLDDOTS, 1) == CZ_FLDDOTS);             // last on page 0
+  CHECK(czStep(CZ_ROWS, -1) == CZ_ROWS);                  // first on page 0
+  CHECK(czStep(CZ_ALARM, -1) == CZ_ALARM);                // page 1 does not go back to page 0
+  CHECK(czStep(CZ_CLICKMS, 1) == CZ_CLICKMS);
+
+  // Customization layout: every entry fits inside column 78, choices do
+  // not touch each other, labels end before their dots, rows are free.
+  for (int i = 0; i < CZ_COUNT; i++) {
+    const CzItem& c = CZ[i];
+    CHECK(c.page >= 0 && c.page < CZ_PAGES);
+    CHECK(c.row >= 4 && c.row <= 27);                     // between instruction and message line
+    CHECK(4 + c.indent + (int)strlen(c.label) < CZ_COL - 2);
+    for (int k = 0; k < c.n; k++) {
+      CHECK((int)strlen(c.ch[k]) < c.cw);                 // at least one blank before the next
+      CHECK(CZ_COL + k * c.cw + (int)strlen(c.ch[k]) <= 78);
+    }
+    for (int j = 0; j < i; j++) CHECK(!(CZ[j].page == c.page && CZ[j].row == c.row));
+  }
 
   // Error texts fit the window message line (60 columns)
   const char* e[4];
@@ -81,3 +111,14 @@ while IFS= read -r l; do
 done < "$work/lines"
 [ $bad -eq 0 ] || exit 1
 echo "settings window texts: all fit in 60 columns ($(wc -l < "$work/lines" | tr -d ' ') checked)"
+
+# Menu lines (mline) and screen frames (mframe) start in column 1 and must
+# end by column 78: 78 characters at most.
+grep -o 'mline([^"]*"[^"]*"' "$ino" | sed 's/^[^"]*"//; s/"$//' > "$work/mlines"
+grep -o 'mframe([^;]*' "$ino" | grep -o '"[^"]*"' | sed 's/^"//; s/"$//' >> "$work/mlines"
+while IFS= read -r l; do
+  n=$(printf '%s' "$l" | wc -c | tr -d ' ')
+  if [ "$n" -gt 78 ]; then echo "FAIL: $n columns: $l"; bad=1; fi
+done < "$work/mlines"
+[ $bad -eq 0 ] || exit 1
+echo "menu screen texts: all fit in 78 columns ($(wc -l < "$work/mlines" | tr -d ' ') checked)"

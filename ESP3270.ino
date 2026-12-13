@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.0.5 (Build69)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.0 (Build70)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -124,7 +124,7 @@
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
 #include "mbedtls/sha256.h"   // admin password hash
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.0.5"
+#define ESP3270_VERSION "3.1.0"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -452,6 +452,7 @@ static void overlayKey(const VirtualKeyItem& k);
 static bool     netProbed = false;
 static bool     menuMode = false, menuDirty = false;
 static void openMenu();
+static void openSetup();
 static void menuKey(const VirtualKeyItem& k);
 static void revertAspect();
 
@@ -538,7 +539,9 @@ static const FontInfo* menuFont = &fabgl::FONT_8x14; static int menuFontH = 14, 
 // Pop-up windows and the VT100 screen keep the larger 25-line font.
 constexpr int MENU_LINES = 33;
 static bool mcacheValid = false;   // menu line cache is in step with the screen (see MenuRow)
-constexpr int MROW_HELP = MENU_LINES - 3, MROW_MSG = MENU_LINES - 2, MROW_VER = MENU_LINES - 1;
+// Bottom of every menu screen (IBM 3483 style): message line, function
+// keys in blue, a blue rule, the WiFi status line and the credit line.
+constexpr int MROW_MSG = MENU_LINES - 4, MROW_HELP = MENU_LINES - 3, MROW_STAT = MENU_LINES - 2, MROW_VER = MENU_LINES - 1;
 static const FontInfo* popFont = &fabgl::FONT_8x16; static int popFontH = 16, popPitch = 18;
 
 // Row pitch = usable height / lines. Use the largest font that fits in that pitch; if the
@@ -2768,13 +2771,6 @@ static int volumePercentToFabGL(uint8_t percent) {
   return ((int)percent * 127 + 50) / 100;
 }
 
-static void adjustVolumePercent(uint8_t &volume, int direction) {
-  int next = (int)volume + (direction > 0 ? 5 : -5);
-  if (next < 0) next = 0;
-  if (next > 100) next = 100;
-  volume = (uint8_t)next;
-}
-
 static void startChime() {
   keyClickWave.enable(false);
   chimeActive = true;
@@ -3368,7 +3364,7 @@ static void handleKey(const VirtualKeyItem& k) {
   if (!k.down) return;
   if (menuMode) { menuKey(k); return; }
   if (vtMode) { vtKey(k); return; }      // the VT100 screen takes every key
-  if ((KALT(k) && k.vk == VK_F12) || (k.CTRL && KALT(k) && k.vk == VK_W)) { openMenu(); return; }
+  if ((KALT(k) && k.vk == VK_F12) || (k.CTRL && KALT(k) && k.vk == VK_W)) { openSetup(); return; }
   // Pop-ups work even while the keyboard is locked; while one is open it takes every key.
   if (KALT(k) && k.vk == VK_F8) { enterVt(VP_TELNET); return; }
   if (KALT(k) && k.vk == VK_F6) { enterVt(VP_SSH); return; }
@@ -3724,12 +3720,20 @@ static void saveWifiConfig() {
 // The WiFi window (M_WIFI) also shows "scanning" and "connecting" (M_SCANNING,
 // M_CONNECTING); M_SCAN is the list of networks found. M_PWDLG asks for the
 // admin password before a setting may change; M_ADMDLG sets that password.
+// M_CONN is the host list shown after boot; M_SETUP the Setup and Utility
+// menu (Alt+F12); M_CUSTOM the Customization pages (display and sound).
 enum { M_CONN, M_WIFI, M_SCAN, M_CONNECTING, M_SCANNING, M_DELCONF, M_KEYS, M_AIDMAP, M_HELP, M_HOSTDLG, M_DELDLG,
-       M_PWDLG, M_ADMDLG };
+       M_PWDLG, M_ADMDLG, M_SETUP, M_CUSTOM };
 static int asel = 0;                // selected key on the AID key mapping screen
 constexpr int MAXSCAN = 24;
 
 static uint8_t  mstate = M_CONN;
+// The full screen a pop-up window is drawn over and goes back to.
+static uint8_t  mbase = M_CONN;
+static bool isBase(uint8_t st) { return st == M_CONN || st == M_SETUP || st == M_CUSTOM; }
+static void setBase() { if (isBase(mstate)) mbase = mstate; }   // call before opening a pop-up
+static int      ssel = 0;          // Setup and Utility: selected item
+static int      czItem = 0, czCol = 0;   // Customization: cursor (item, choice)
 static int      dscroll = 0;       // first host shown in the delete window
 static int      csel = 0, lsel = 0, editIdx = -1, delIdx = -1;
 static char     mmsg[72] = "";
@@ -3802,18 +3806,74 @@ static int apCheck(const char* pw, const char* again, const char** err) {
   return -1;
 }
 
-// True when a key on the connection list would change a setting, so it
-// needs the admin password first (when one is set). 'fixed' is the item
-// under the cursor counted from the first fixed item ([ Add connection ]);
-// it is negative on a saved host. Moving, connecting, help, the keyboard
-// map, resume and disconnect never need it.
-static bool cfgKey(int fixed, char ascii, bool enter, bool leftRight, bool del) {
-  if (ascii == 'a' || ascii == 'A' || ascii == 'w' || ascii == 'W') return true;   // add host, WiFi
-  if (ascii == 'd' || ascii == 'D' || del) return true;                            // delete host
-  if ((ascii == 'e' || ascii == 'E') && fixed < 0) return true;                    // edit host
-  if (enter) return fixed >= 0 && fixed <= 11;          // add .. AID key mapping
-  if (leftRight) return fixed >= 4 && fixed <= 9;       // font .. display aspect
-  return false;
+// Setup and Utility menu items, in screen order. Resume and Disconnect are
+// shown only while a 3270 session is up.
+enum { SU_DISPLAY, SU_SOUND, SU_WIFI, SU_PASSWORD, SU_AIDMAP, SU_KEYS, SU_HELP,
+       SU_HOSTS, SU_RESUME, SU_DISCONNECT, SU_COUNT };
+
+// Items that open a screen that changes settings need the admin password
+// (when one is set). Display and sound only look until SPACEBAR selects.
+static bool setupItemNeedsPw(int item) { return item == SU_WIFI || item == SU_PASSWORD || item == SU_AIDMAP; }
+
+// Keys on the host list that change the saved hosts: A adds; E edits and
+// D / Delete delete when there is a host under the cursor.
+static bool hostKeyNeedsPw(char ascii, bool del, bool onHost) {
+  if (ascii == 'a' || ascii == 'A') return true;
+  if (!onHost) return false;
+  return ascii == 'e' || ascii == 'E' || ascii == 'd' || ascii == 'D' || del;
+}
+
+// Customization pages: one entry per line. A heading (n = 0) is a blue
+// title over indented entries; the cursor never stops on it. Choices are
+// laid out from column CZ_COL, cw columns apart (at most 10 characters each).
+enum { CZ_ROWS, CZ_FONT, CZ_ASPECT, CZ_CURHEAD, CZ_CURSHAPE, CZ_CURBLINK, CZ_FLDHEAD, CZ_FLDDOTS,
+       CZ_ALARM, CZ_BELLVOL, CZ_CLICK, CZ_CLICKVOL, CZ_CLICKHZ, CZ_CLICKMS, CZ_COUNT };
+constexpr int CZ_PAGES = 2, CZ_COL = 32;
+struct CzItem { int page, row, indent, n, cw; const char* label; const char* ch[5]; };
+static const CzItem CZ[CZ_COUNT] = {
+  {0,  4, 0, 3, 11, "Screen rows x columns", {"24 x 80", "32 x 80", "43 x 80"}},
+  {0,  6, 0, 3, 11, "Terminal font",         {"IBM 3483", "IBM 3472", "FabGL"}},
+  {0,  8, 0, 3, 11, "Display aspect",        {"4:3", "16:10", "16:9"}},
+  {0, 10, 0, 0, 0,  "Cursor",                {}},
+  {0, 11, 2, 2, 11, "Shape",                 {"Block", "Underscore"}},
+  {0, 12, 2, 2, 11, "Blinking",              {"Yes", "No"}},
+  {0, 14, 0, 0, 0,  "Input fields",          {}},
+  {0, 15, 2, 2, 11, "Dots in empty places",  {"Yes", "No"}},
+  {1,  4, 0, 2, 11, "Alarm",                 {"Bell", "Flash"}},
+  {1,  6, 0, 5, 9,  "Bell volume",           {"0%", "25%", "50%", "75%", "100%"}},
+  {1,  8, 0, 2, 11, "Key click",             {"Yes", "No"}},
+  {1, 10, 0, 5, 9,  "Key click volume",      {"0%", "25%", "50%", "75%", "100%"}},
+  {1, 12, 0, 5, 9,  "Key click frequency",   {"250 Hz", "450 Hz", "800 Hz", "1200 Hz", "2000 Hz"}},
+  {1, 14, 0, 5, 9,  "Key click duration",    {"2 ms", "4 ms", "6 ms", "10 ms", "20 ms"}},
+};
+// Values behind the 5-step choices
+static const int CZ_VOL[5] = {0, 25, 50, 75, 100};
+static const int CZ_HZ[5]  = {250, 450, 800, 1200, 2000};
+static const int CZ_MS[5]  = {2, 4, 6, 10, 20};
+
+// Index of the value in t[0..n-1] nearest to v (a saved value that is not
+// one of the choices shows as the closest one).
+static int czNearest(int v, const int* t, int n) {
+  int best = 0;
+  for (int i = 1; i < n; i++) {
+    int d = v - t[i], db = v - t[best];
+    if ((d < 0 ? -d : d) < (db < 0 ? -db : db)) best = i;
+  }
+  return best;
+}
+
+// Next entry from 'item' in direction dir on the same page, skipping
+// headings; stays put at the first / last entry of the page.
+static int czStep(int item, int dir) {
+  for (int i = item + dir; i >= 0 && i < CZ_COUNT && CZ[i].page == CZ[item].page; i += dir)
+    if (CZ[i].n) return i;
+  return item;
+}
+
+// First entry (not a heading) of a page.
+static int czFirst(int page) {
+  for (int i = 0; i < CZ_COUNT; i++) if (CZ[i].page == page && CZ[i].n) return i;
+  return 0;
 }
 // END SETTINGS FORM LOGIC
 
@@ -3851,43 +3911,75 @@ static int      scanRaw = 0;
 // row whose text and colours are unchanged and msep skips a separator that is
 // already there, so moving the selection repaints just two lines.
 // mcacheValid = false (layout change, screen cleared) forces a full redraw.
-struct MenuRow { char t[COLS + 1]; int8_t fg, bg; bool used, sep; };
+// Each cached row keeps 79 characters and a colour byte per character
+// (foreground Color in the low nibble, background in the high nibble), so a
+// row can mix colours: a green label, white choices, the yellow current
+// value and the highlighted cursor, as on the IBM 3483 setup screens.
+constexpr int MW = COLS - 1;           // menu rows use columns 0..78, never 79
+struct MenuRow { char t[MW]; uint8_t a[MW]; bool used, sep; };
 static MenuRow mcache[MENU_LINES];
 static bool mDrawing = false;
 static bool mTouched[MENU_LINES], mRedrawn[MENU_LINES], mSepNow[MENU_LINES];
 
-static void mlineRaw(int row, const char* b, Color fg, Color bg);
+static inline uint8_t mattr(Color fg, Color bg) { return (uint8_t)(((int)fg & 15) | (((int)bg & 15) << 4)); }
 
-static void mline(int row, const char* s, Color fg = Color::White, Color bg = Color::Black) {
-  char b[COLS + 1];
-  snprintf(b, sizeof b, " %-*.*s", COLS - 2, COLS - 2, s);   // leading space + 78 = column 79 at most
+// A menu row being put together: spaces in white on black to start with.
+struct MRowB {
+  char t[MW + 1]; uint8_t a[MW];
+  MRowB() { memset(t, ' ', MW); t[MW] = 0; memset(a, mattr(Color::White, Color::Black), MW); }
+  // Text s from column col in the given colours, cut off after column 78.
+  void put(int col, const char* s, Color fg, Color bg = Color::Black) {
+    for (; *s && col < MW; s++, col++) if (col >= 0) { t[col] = *s; a[col] = mattr(fg, bg); }
+  }
+};
+// Declared here, after MRowB: otherwise the Arduino builder puts its own
+// prototypes for them at the top of the file, before MRowB exists.
+static void mlineA(int row, const MRowB& r);
+static void czLabel(MRowB& r, const CzItem& c);
+
+// Paint a row: each run of characters with the same colours is one filled
+// rectangle plus one drawText. Column 79 is always left black.
+static void mlineRawA(int row, const char* t, const uint8_t* a) {
+  int y = VGA_Y0 + row * CELL_H;
+  char run[COLS];
+  canvas.setBrushColor(Color::Black);
+  canvas.fillRectangle(MW * CELL_W, y, COLS * CELL_W - 1, y + CELL_H - 1);
+  for (int c = 0; c < MW; ) {
+    int e = c;
+    while (e < MW && a[e] == a[c]) e++;
+    memcpy(run, t + c, e - c); run[e - c] = 0;
+    // Fill the whole cell height first: drawText does not paint the
+    // spacing lines above and below the glyphs.
+    canvas.setBrushColor((Color)(a[c] >> 4));
+    canvas.fillRectangle(c * CELL_W, y, e * CELL_W - 1, y + CELL_H - 1);
+    canvas.setPenColor((Color)(a[c] & 15));
+    canvas.drawText(c * CELL_W, y + glyphOff, run);
+    c = e;
+  }
+}
+
+// Draw a row through the cache: while drawMenu runs, a row whose text and
+// colours are unchanged is not painted again (no flashing when the cursor moves).
+static void mlineA(int row, const MRowB& r) {
   if (mDrawing && row >= 0 && row < MENU_LINES) {
     MenuRow& m = mcache[row];
     mTouched[row] = true;
-    if (mcacheValid && m.used && m.fg == (int8_t)fg && m.bg == (int8_t)bg && !strcmp(m.t, b)) return;
-    strlcpy(m.t, b, sizeof m.t); m.fg = (int8_t)fg; m.bg = (int8_t)bg; m.used = true;
+    if (mcacheValid && m.used && !memcmp(m.t, r.t, MW) && !memcmp(m.a, r.a, MW)) return;
+    memcpy(m.t, r.t, MW); memcpy(m.a, r.a, MW); m.used = true;
     mRedrawn[row] = true;               // painting the row also wipes a separator on it
   }
-  mlineRaw(row, b, fg, bg);
+  mlineRawA(row, r.t, r.a);
 }
 
-static void mlineRaw(int row, const char* b, Color fg, Color bg) {
-  canvas.setPenColor(fg);
-  canvas.setBrushColor(bg);
-  int y = VGA_Y0 + row * CELL_H;
-  // Always paint the whole row in the background colour first: drawText does
-  // not fill behind the glyphs, so without this a selected (reverse-video
-  // green) line would show no bar when the font is as tall as the row.
-  canvas.fillRectangle(0, y, COLS * CELL_W - 1, y + CELL_H - 1);
-  canvas.drawText(0, y + glyphOff, b);
+// One colour for the whole row; the text starts in column 1 as before.
+static void mline(int row, const char* s, Color fg = Color::White, Color bg = Color::Black) {
+  MRowB r;
+  memset(r.a, mattr(fg, bg), MW);
+  r.put(1, s, fg, bg);
+  mlineA(row, r);
 }
 
 // ---- WiFi scan (non-blocking) ----
-// Fixed entries after the saved connections in the connection menu:
-// 0 add, 1 delete, 2 WiFi, 3-9 settings, 10 SSH admin password, 11 AID key
-// mapping, 12 keyboard map (+13 resume, 14 disconnect).
-constexpr int MENU_FIXED = 13;
-
 // Thin horizontal separator at the top edge of menu text row 'row'. Rows are
 // taller than the font, so the top pixel line is spacing and the line never
 // cuts through text. Draw it after the row's text, which fills its own cell.
@@ -4133,6 +4225,7 @@ static void beginEdit(int idx) {
     snprintf(mmsg, sizeof mmsg, "Connection list is full (max %d) - delete one first", MAXCONN);
     return;
   }
+  setBase();
   editIdx = idx;
   if (idx >= 0) {
     strlcpy(pendName, saved[idx].name, sizeof pendName);
@@ -4157,6 +4250,7 @@ static void startConnect() {
 
 // ---- open / close ----
 static void pingStop();
+// The host list: shown after boot, when a session ends, and from Setup.
 static void openMenu() {
   if (overlay == OV_PING) pingStop();   // don't leave a ping running in the background
   overlay = OV_NONE;                    // a pop-up never survives into the menu
@@ -4164,14 +4258,21 @@ static void openMenu() {
   menuMode = true; menuDirty = true;
   applyFont(true);
   mstate = M_CONN;
-  int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
-  if (csel >= total) csel = total - 1;
+  if (csel >= connCount) csel = connCount ? connCount - 1 : 0;
   if (csel < 0) csel = 0;
+}
+
+// Alt+F12: the Setup and Utility menu.
+static void openSetup() {
+  openMenu();
+  mstate = M_SETUP;
+  ssel = 0;
 }
 
 // ---- WiFi, admin password and unlock windows: opening ----
 // The WiFi window starts with the saved network, so Connect alone retries it.
 static void openWifiDlg() {
+  setBase();
   strlcpy(pendSsid, cfgSsid, sizeof pendSsid);
   strlcpy(pendPass, cfgPass, sizeof pendPass);
   wfSel = pendSsid[0] ? WF_CONNECT : WF_SCAN;
@@ -4184,6 +4285,7 @@ static bool cfgLocked() { return admHash[0] && !cfgUnlocked; }
 
 // Ask for the admin password; once it is right, key k runs again.
 static void askUnlock(const VirtualKeyItem& k) {
+  setBase();
   gateKey = k; gateHave = true;
   memset(pwTry, 0, sizeof pwTry); pwErr[0] = 0;
   pwSel = PW_PASS; pwShow = false;
@@ -4201,6 +4303,7 @@ static void wifiEntry() {
 }
 
 static void openAdmDlg() {
+  setBase();
   memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain);
   apErr[0] = 0; apSel = AP_NEW; apShow = false;
   mstate = M_ADMDLG;
@@ -4300,14 +4403,6 @@ static void connectTo(int idx) {
   closeMenu();
 }
 
-// Connect to the last-used connection, or the first one in the list if none was used yet.
-static bool autoConnect() {
-  if (connCount <= 0 || !cfgSsid[0]) return false;
-  int idx = (lastConn >= 0 && lastConn < connCount) ? lastConn : 0;
-  connectTo(idx);
-  return true;
-}
-
 static void disconnectSession() {
   client->stop();
   sessionUp = false; sessionWanted = false;
@@ -4315,31 +4410,6 @@ static void disconnectSession() {
 }
 
 // ---- drawing ----
-static void itemLabel(int i, char* out, size_t n) {
-  if (i < connCount) { snprintf(out, n, "%-22s %s:%u%s", saved[i].name, saved[i].host, (unsigned)saved[i].port, saved[i].tls ? "  TLS" : ""); return; }
-  switch (i - connCount) {
-    case 0:  snprintf(out, n, "[ Add connection ]"); break;
-    case 1:  snprintf(out, n, "[ Delete connection ]"); break;
-    case 2:  snprintf(out, n, "[ WiFi settings ]"); break;
-    case 3:  snprintf(out, n, "[ Screen size: %d rows x 80 (%s) - Enter to change ]", cfgRows, cfgRows == 43 ? "3278-4" : cfgRows == 32 ? "3278-3" : "3278-2"); break;
-    case 4:  snprintf(out, n, "[ Terminal font: %s - Enter/Left/Right ]", fontName()); break;
-    case 5:  snprintf(out, n, "[ Alarm: %s - Bell volume: %u%% - Enter/Left/Right ]", cfgAlarm ? "flash screen" : "bell", (unsigned)cfgBellVolume); break;
-    case 6:  snprintf(out, n, "[ Key click: %s - Volume: %u%% - Enter/Left/Right ]", cfgKeyClick ? "on" : "off", (unsigned)cfgKeyClickVolume); break;
-    case 7:  snprintf(out, n, "[ Click frequency: %u Hz - Enter/Left/Right ]", (unsigned)cfgKeyClickHz); break;
-    case 8:  snprintf(out, n, "[ Click duration: %u ms - Enter/Left/Right ]", (unsigned)cfgKeyClickMs); break;
-    case 9:  snprintf(out, n, "[ Display aspect: %s - Enter/Left/Right ]", ASPECT_NAME[cfgAspect]); break;
-    case 10:
-      if (!admHash[0]) snprintf(out, n, "[ SSH admin server: off (no password) - Enter to set a password ]");
-      else if (WiFi.status() == WL_CONNECTED)
-        snprintf(out, n, "[ SSH admin server: on - ssh admin@%s - Enter to change ]", WiFi.localIP().toString().c_str());
-      else snprintf(out, n, "[ SSH admin server: on (waiting for WiFi) - Enter to change ]");
-      break;
-    case 11: snprintf(out, n, "[ AID key mapping - which key sends which AID - Enter to change ]"); break;
-    case 12: snprintf(out, n, "[ Keyboard map - where the AID keys are ]"); break;
-    case 13: snprintf(out, n, "[ Resume session ]"); break;
-    default: snprintf(out, n, "[ Disconnect session ]"); break;
-  }
-}
 
 // ---- Add / edit host window ----
 // Drawn in menu text cells over the connection list after the rest of the
@@ -4617,9 +4687,215 @@ static void drawAdmDlg() {
   dlgFrame(AD_ROW, AD_H);
 }
 
+// ---- IBM 3483 style screens ----
+// Frame of every menu screen: the title centred in blue on row 0 (an
+// optional note, e.g. "More: +", at its right), a blue rule under it and
+// the green instruction on row 2. At the bottom: the function keys in blue
+// on MROW_HELP, a blue rule, the WiFi status and the credit line.
+static void mframe(const char* title, const char* note, const char* instr, const char* fkeys) {
+  MRowB r;
+  r.put((MW - (int)strlen(title)) / 2, title, Color::Blue);   // palette 1: the 3483's violet blue
+  if (note) r.put(MW - 2 - (int)strlen(note), note, Color::BrightWhite);
+  mlineA(0, r);
+  msep(1);
+  if (instr) mline(2, instr, Color::Green);
+  mline(MROW_HELP, fkeys, Color::Blue);
+  msep(MROW_STAT);
+}
+
+// Status line under the bottom rule: WiFi on the left, the board's address
+// on the right; and the centred credit line below it.
+static void mstatus() {
+  char b[80], ip[40];
+  bool wup = (WiFi.status() == WL_CONNECTED);
+  if (cfgSsid[0]) snprintf(b, sizeof b, "WiFi %.32s (%s)", cfgSsid, wup ? "connected" : "not connected");
+  else strlcpy(b, "WiFi not set up", sizeof b);
+  if (wup) snprintf(ip, sizeof ip, "Board IP %s", WiFi.localIP().toString().c_str());
+  else ip[0] = 0;
+  MRowB r;
+  r.put(1, b, Color::Cyan);
+  r.put(MW - 1 - (int)strlen(ip), ip, Color::Cyan);   // at most 79 + 1 columns: never past 78
+  mlineA(MROW_STAT, r);
+  const char* cr = "ESP3270 by Centar, Extensions by Moshix - Version " ESP3270_VERSION;
+  MRowB v;
+  v.put((MW - (int)strlen(cr)) / 2, cr, Color::Cyan);
+  mlineA(MROW_VER, v);
+}
+
+// Host list (start screen). Name in white, address in green, the
+// selected host on a yellow bar like the 3483's selection.
+static void drawHosts() {
+  mframe("Connect to a Host", nullptr, "Move cursor to desired host and press ENTER.",
+         sessionUp ? "Enter=Connect  A=Add  E=Edit  D=Delete  F3=Return  Alt+F12=Setup"
+                   : "Enter=Connect  A=Add  E=Edit  D=Delete  Alt+F12=Setup");
+  if (!connCount) mline(4, "   No hosts saved yet - press A to add one.", Color::BrightWhite);
+  for (int i = 0; i < connCount; i++) {
+    char nm[24], hp[48];
+    snprintf(nm, sizeof nm, "%-22.22s", saved[i].name);
+    snprintf(hp, sizeof hp, "%.32s:%u", saved[i].host, (unsigned)saved[i].port);
+    // Columns: name 4..25, address 28..66 (up to 38), TLS 68..70: all < 79
+    MRowB r;
+    bool sel = (i == csel);
+    Color bg = sel ? Color::Yellow : Color::Black;
+    if (sel) r.put(3, " ", Color::Black, bg);
+    r.put(4, nm, sel ? Color::Black : Color::BrightWhite, bg);
+    if (sel) r.put(26, "  ", Color::Black, bg);
+    r.put(28, hp, sel ? Color::Black : Color::Green, bg);
+    if (saved[i].tls) r.put(28 + (int)strlen(hp), "  TLS", sel ? Color::Black : Color::Cyan, bg);
+    if (sel) r.put(28 + (int)strlen(hp) + (saved[i].tls ? 5 : 0), " ", Color::Black, bg);
+    mlineA(4 + i, r);
+  }
+  if (sessionUp) {
+    char b[100];
+    snprintf(b, sizeof b, "   Session: %.23s (%.32s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
+    mline(MROW_MSG - 2, b, Color::Cyan);
+  }
+}
+
+// Setup and Utility menu (Alt+F12)
+static const char* const SU_NAME[SU_COUNT] = {
+  "Setup display", "Setup sound", "Setup WiFi", "Set password", "AID key mapping",
+  "Keyboard map", "Help: Alt+F keys", "Connect to a host", "Resume session", "Disconnect session" };
+static int suCount() { return sessionUp ? SU_COUNT : SU_RESUME; }
+static int suRow(int i) { return i < SU_HOSTS ? 4 + 2 * i : 20 + 2 * (i - SU_HOSTS); }   // rows 4..16, 20..24
+
+static void drawSetup() {
+  mframe("Setup and Utility", nullptr, "Move cursor to desired selection and press ENTER.", "F3=Exit");
+  for (int i = 0; i < suCount(); i++) {
+    MRowB r;
+    bool sel = (i == ssel);
+    r.put(4, SU_NAME[i], sel ? Color::Black : Color::BrightWhite, sel ? Color::Yellow : Color::Black);
+    // A short note on the current state, in turquoise from column 26
+    char note[64] = "";
+    if (i == SU_WIFI) snprintf(note, sizeof note, "%.32s", cfgSsid[0] ? cfgSsid : "not set up");
+    if (i == SU_PASSWORD) strlcpy(note, admHash[0] ? "set - settings are protected" : "none - SSH admin server off", sizeof note);
+    if (i == SU_RESUME || i == SU_DISCONNECT) snprintf(note, sizeof note, "%.23s", curConnName);
+    if (note[0]) r.put(26, note, Color::Cyan);
+    mlineA(suRow(i), r);
+  }
+}
+
+// Customization: current value of an entry as a choice index, and setting it.
+static int czGet(int it) {
+  switch (it) {
+    case CZ_ROWS:     return cfgRows == 24 ? 0 : cfgRows == 32 ? 1 : 2;
+    case CZ_FONT:     return cfgFont == 1 ? 0 : cfgFont == 2 ? 1 : 2;
+    case CZ_ASPECT:   return cfgAspect;
+    case CZ_CURSHAPE: return cfgCurShape;
+    case CZ_CURBLINK: return cfgCurBlink ? 0 : 1;
+    case CZ_FLDDOTS:  return cfgFieldDots ? 0 : 1;
+    case CZ_ALARM:    return cfgAlarm;
+    case CZ_BELLVOL:  return czNearest(cfgBellVolume, CZ_VOL, 5);
+    case CZ_CLICK:    return cfgKeyClick ? 0 : 1;
+    case CZ_CLICKVOL: return czNearest(cfgKeyClickVolume, CZ_VOL, 5);
+    case CZ_CLICKHZ:  return czNearest(cfgKeyClickHz, CZ_HZ, 5);
+    case CZ_CLICKMS:  return czNearest(cfgKeyClickMs, CZ_MS, 5);
+  }
+  return 0;
+}
+
+static void czSet(int it, int i) {
+  switch (it) {
+    case CZ_ROWS:
+      cfgRows = i == 0 ? 24 : i == 1 ? 32 : 43;
+      prefs.putUChar("rows", (uint8_t)cfgRows);
+      snprintf(mmsg, sizeof mmsg, "Screen size takes effect with the next connection");
+      break;
+    case CZ_FONT:
+      cfgFont = i == 0 ? 1 : i == 1 ? 2 : 0;
+      prefs.putUChar("termfont", cfgFont);
+      layoutFonts();
+      snprintf(mmsg, sizeof mmsg, "Terminal font: %s", fontName());
+      break;
+    case CZ_ASPECT: {
+      // 4:3 is the standard 640x480 mode every monitor shows, so it is saved
+      // at once. A wide mode might not be shown at all, so it is kept only
+      // when confirmed with Y (any other key, or 12 s, goes back).
+      if (i == cfgAspect && !aspectPending) break;
+      uint8_t was = cfgAspect;
+      cfgAspect = i;
+      if (!aspectPending) aspectPrev = was;
+      setAspectMode(cfgAspect);
+      if (cfgAspect == 0) {
+        aspectPending = false;
+        prefs.putUChar("aspect", cfgAspect);
+        snprintf(mmsg, sizeof mmsg, "Display aspect saved: %s", ASPECT_NAME[cfgAspect]);
+      } else {
+        aspectPending = true; aspectDeadline = millis() + 12000;
+        snprintf(mmsg, sizeof mmsg, "%s - press Y within 12 s to keep it", ASPECT_NAME[cfgAspect]);
+      }
+      break;
+    }
+    case CZ_CURSHAPE: cfgCurShape = i; prefs.putUChar("curshape", cfgCurShape); break;
+    case CZ_CURBLINK: cfgCurBlink = (i == 0); prefs.putBool("curblink", cfgCurBlink); break;
+    case CZ_FLDDOTS:  cfgFieldDots = (i == 0); prefs.putBool("fdots", cfgFieldDots); break;
+    case CZ_ALARM:
+      cfgAlarm = i; prefs.putUChar("alarm", (uint8_t)cfgAlarm);
+      if (cfgAlarm == 0) startChime();   // let the user hear the bell
+      break;
+    case CZ_BELLVOL:
+      cfgBellVolume = CZ_VOL[i]; prefs.putUChar("bellv", cfgBellVolume);
+      startChime();                      // hear the new level
+      break;
+    case CZ_CLICK:
+      cfgKeyClick = (i == 0); prefs.putBool("keyclick", cfgKeyClick);
+      break;
+    case CZ_CLICKVOL:
+      cfgKeyClickVolume = CZ_VOL[i]; prefs.putUChar("kcv", cfgKeyClickVolume);
+      previewKeyClick();
+      break;
+    case CZ_CLICKHZ:
+      cfgKeyClickHz = CZ_HZ[i]; prefs.putUShort("kcfreq", cfgKeyClickHz);
+      previewKeyClick();
+      break;
+    case CZ_CLICKMS:
+      cfgKeyClickMs = CZ_MS[i]; prefs.putUChar("kcdur", cfgKeyClickMs);
+      previewKeyClick();
+      break;
+  }
+}
+
+// Open the Customization pages at 'page', cursor on the first entry's value.
+static void openCustom(int page) {
+  czItem = czFirst(page);
+  czCol = czGet(czItem);
+  mstate = M_CUSTOM;
+}
+
+// Label with a dotted leader up to column CZ_COL - 2, e.g.
+// "Screen rows x columns . . . ." The dots sit on odd columns, so they
+// line up from one entry to the next.
+static void czLabel(MRowB& r, const CzItem& c) {
+  int col = 4 + c.indent;
+  r.put(col, c.label, c.n ? Color::Green : Color::Blue);
+  if (!c.n) return;                      // a heading has no dots
+  for (int x = col + (int)strlen(c.label) + 1; x < CZ_COL - 1; x++)
+    if (x & 1) r.put(x, ".", Color::Green);
+}
+
+static void drawCustom() {
+  int page = CZ[czItem].page;
+  mframe("Customization", page == 0 ? "More: +" : "More: -",
+         "Move cursor to desired choice, then press SPACEBAR to select.",
+         page == 0 ? "F3=Exit                F8=Forward" : "F3=Exit                F7=Backward");
+  for (int it = 0; it < CZ_COUNT; it++) {
+    const CzItem& c = CZ[it];
+    if (c.page != page) continue;
+    MRowB r;
+    czLabel(r, c);
+    int cur = c.n ? czGet(it) : -1;
+    for (int i = 0; i < c.n; i++) {
+      // Current value yellow, others white; the cursor black on white.
+      bool at = (it == czItem && i == czCol);
+      Color fg = at ? Color::Black : (i == cur ? Color::Yellow : Color::BrightWhite);
+      r.put(CZ_COL + i * c.cw, c.ch[i], fg, at ? Color::BrightWhite : Color::Black);
+    }
+    mlineA(c.row, r);
+  }
+}
+
 static void drawMenu() {
   menuDirty = false;
-  const Color selFg = Color::Black, selBg = Color::BrightGreen;
   char b[110];
   // Full redraw on a new screen (state change, pop-up opened) or after the
   // layout was reset; the keyboard map draws graphics outside the cache.
@@ -4638,69 +4914,13 @@ static void drawMenu() {
   lastState = screen;
   memset(mTouched, 0, sizeof mTouched); memset(mRedrawn, 0, sizeof mRedrawn); memset(mSepNow, 0, sizeof mSepNow);
   mDrawing = true;
-  bool wup = (WiFi.status() == WL_CONNECTED);
-  {
-    // Title on the left, the board's own IP address on the right (77 chars + mline's leading space)
-    // Every other screen is the connection list, possibly with a pop-up on it.
-    const char* title = mstate == M_KEYS ? "TN3270 - Keyboard map" :
-                        mstate == M_AIDMAP ? "TN3270 - AID key mapping" :
-                        mstate == M_HELP ? "TN3270 - Help: Alt+F keys" : "TN3270 - Connections";
-    char ipb[32];
-    if (wup) snprintf(ipb, sizeof ipb, "Board IP %s", WiFi.localIP().toString().c_str());
-    else strlcpy(ipb, "Board IP: no WiFi", sizeof ipb);
-    snprintf(b, sizeof b, "%-45s%32s", title, ipb);
-    mline(0, b, Color::BrightWhite, Color::Blue);
-  }
 
-  switch (mstate) {
-    case M_HOSTDLG:                     // the list stays visible under the pop-ups
-    case M_WIFI: case M_SCAN: case M_SCANNING: case M_CONNECTING:
-    case M_PWDLG: case M_ADMDLG:
-    case M_DELDLG:
-    case M_DELCONF:
-    case M_CONN: {
-      if (cfgSsid[0]) {
-        snprintf(b, sizeof b, "WiFi    : %s  [%s]", cfgSsid, wup ? "connected" : "not connected");
-        if (wup) { String ip = WiFi.localIP().toString(); size_t l = strlen(b); snprintf(b + l, sizeof b - l, "  IP %s", ip.c_str()); }
-      } else snprintf(b, sizeof b, "WiFi    : not set up (choose WiFi settings)");
-      mline(2, b, Color::BrightCyan);
-      int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
-      // The list runs from row 4 down to the line above the message line. If it
-      // does not fit, the "Session :" line is dropped (the Resume / Disconnect
-      // items already show there is a session) and the list starts at row 3.
-      int top = (4 + total <= MROW_MSG) ? 4 : 3;
-      bool help = (top + total <= MROW_HELP);   // help line only if it is free
-      if (top == 4) {
-        if (sessionUp) snprintf(b, sizeof b, "Session : %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
-        else           snprintf(b, sizeof b, "Session : none");
-        mline(3, b, Color::BrightCyan);
-      }
-      // If the list is longer than the rows left above the message line, show
-      // a window of it that follows the selection (mscroll = first item shown).
-      static int mscroll = 0;
-      int vis = MROW_MSG - top;
-      if (total <= vis) mscroll = 0;
-      else {
-        if (csel < mscroll) mscroll = csel;
-        if (csel >= mscroll + vis) mscroll = csel - vis + 1;
-        if (mscroll > total - vis) mscroll = total - vis;
-      }
-      for (int i = mscroll; i < total && i < mscroll + vis; i++) {
-        itemLabel(i, b, sizeof b);
-        bool sel = (i == csel);
-        mline(top + i - mscroll, b, sel ? selFg : Color::White, sel ? selBg : Color::Black);
-      }
-      if (help) mline(MROW_HELP, "Up/Down Enter Left/Right  A add  E edit  D delete  W WiFi  K keys  F1 help");
-      // Separators: status | connections | add/delete/WiFi | settings | keyboard & session
-      msep(top);
-      const int groups[3] = {connCount, connCount + 3, connCount + 11};
-      for (int g : groups) {
-        int r = top + g - mscroll;
-        if (g > 0 && r > top && r < top + vis) msep(r);
-      }
-      if (help) msep(MROW_HELP);
-      break;
-    }
+  // A pop-up window is drawn over the full screen it was opened from.
+  uint8_t base = (isBase(mstate) || mstate == M_KEYS || mstate == M_AIDMAP || mstate == M_HELP) ? mstate : mbase;
+  switch (base) {
+    case M_CONN:   drawHosts(); break;
+    case M_SETUP:  drawSetup(); break;
+    case M_CUSTOM: drawCustom(); break;
     case M_HELP: {
       // Every line stays well inside 79 columns.
       static const char* const help[] = {
@@ -4712,36 +4932,40 @@ static void drawMenu() {
         "Alt+F9    Ping a host or IPv4 address. Ctrl+C stops",
         "Alt+F10   RPN calculator",
         "Alt+F11   Session information: address, TLS, bytes sent and received",
-        "Alt+F12   This setup menu (also Ctrl+Alt+W)",
+        "Alt+F12   Setup and Utility (also Ctrl+Alt+W)",
         "",
         "Right Ctrl = ENTER     Enter = New Line     Left Ctrl = RESET",
         "F-keys, PgUp/PgDn, Alt+1-3, Esc: AID keys - see AID key mapping (menu)",
         "The 3270, telnet and SSH sessions keep running behind every window.",
       };
+      mframe("Help: Alt+F keys", nullptr, "What the Alt+F keys and special keys do.", "Any key=Exit");
       for (int i = 0; i < (int)(sizeof help / sizeof help[0]); i++)
-        mline(3 + i, help[i], i < 9 ? Color::White : Color::BrightCyan);
-      mline(MROW_HELP, "Any key: back");
-      msep(3); msep(MROW_HELP);
+        mline(4 + i, help[i], i < 9 ? Color::BrightWhite : Color::Cyan);
       break;
     }
     case M_AIDMAP: {
-      mline(2, "Which 3270 AID each keyboard key sends (- = nothing)", Color::BrightCyan);
+      mframe("AID Key Mapping", nullptr, "Move cursor to a key, press SPACEBAR for the next AID it sends.",
+             "F3=Exit  Bksp=Previous AID  D=Default  R=Reset all");
       static int ascroll = 0;              // first key shown; the list is longer than the screen
-      const int top = 4, vis = MROW_HELP - top;
+      const int top = 4, vis = MROW_MSG - 1 - top;
       if (asel < ascroll) ascroll = asel;
       if (asel >= ascroll + vis) ascroll = asel - vis + 1;
       for (int i = ascroll; i < AK_COUNT && i < ascroll + vis; i++) {
-        snprintf(b, sizeof b, "%-12s  ->  %-6s%s", AK_NAME[i], AIDC_NAME[keyAid[i]],
-                 keyAid[i] == aidDefault(i) ? "" : "   (changed)");
+        // Key name green, its AID white (yellow on the selected key), "changed" turquoise
+        MRowB r;
         bool sel = (i == asel);
-        mline(top + i - ascroll, b, sel ? selFg : Color::White, sel ? selBg : Color::Black);
+        snprintf(b, sizeof b, "%-12s", AK_NAME[i]);
+        r.put(4, b, Color::Green);
+        snprintf(b, sizeof b, "%-6s", keyAid[i] ? AIDC_NAME[keyAid[i]] : "-");
+        r.put(20, b, sel ? Color::Black : Color::BrightWhite, sel ? Color::BrightWhite : Color::Black);
+        if (keyAid[i] != aidDefault(i)) r.put(29, "(changed)", Color::Cyan);
+        mlineA(top + i - ascroll, r);
       }
-      mline(MROW_HELP, "Up/Down: key   Left/Right/Enter: AID   D: default   R: reset all   Esc: back");
-      msep(top); msep(MROW_HELP);
       break;
     }
     case M_KEYS: {
       // Keyboard picture from row 2 down, then the key legend under it.
+      mframe("Keyboard Map", nullptr, nullptr, "Cyan: 3270 AID key   Green: editing   Red: reset      Any key=Exit");
       int yEnd = drawKeyboardMap(VGA_Y0 + 2 * CELL_H);
       int r = (yEnd - VGA_Y0 + CELL_H - 1) / CELL_H + 1;          // first free text row
       // The first three lines follow the AID key mapping.
@@ -4763,17 +4987,13 @@ static void drawMenu() {
         "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
         "Alt: F1 game F2 AID F3 cursor F6 ssh F8 tel F9 ping F10 calc F11 info F12 menu",
       };
-      for (int i = 0; i < 6 && r + i < MROW_HELP; i++) mline(r + i, legend[i], Color::White);
+      for (int i = 0; i < 6 && r + i < MROW_MSG; i++) mline(r + i, legend[i], Color::White);
       if (r > 2) msep(r);
-      mline(MROW_HELP, "Cyan: 3270 AID key   Green: editing   Red: reset      any key: back");
-      msep(MROW_HELP);
       break;
     }
   }
   if (mmsg[0]) mline(MROW_MSG, mmsg, Color::BrightWhite);
-  msep(MROW_VER);                                 // version line
-  snprintf(b, sizeof b, "%*s", 66, "ESP3270 by Centar, Extensions by Moshix - Version " ESP3270_VERSION); // centred credit and version
-  mline(MROW_VER, b, Color::Cyan);
+  mstatus();
 
   // Rows drawn last time but not this time are blanked; separators that are
   // gone are removed by repainting their row; separators on repainted rows
@@ -4785,7 +5005,7 @@ static void drawMenu() {
     if (m.used && !mTouched[r]) { m.used = false; repaint = true; }
     if (m.sep && !mSepNow[r] && !mRedrawn[r]) repaint = true;
     if (repaint) {
-      if (m.used) mlineRaw(r, m.t, (Color)m.fg, (Color)m.bg);
+      if (m.used) mlineRawA(r, m.t, m.a);
       else { canvas.setBrushColor(Color::Black); int y = VGA_Y0 + r * CELL_H; canvas.fillRectangle(0, y, COLS * CELL_W - 1, y + CELL_H - 1); }
       if (mSepNow[r]) msep(r);
     } else if (mSepNow[r] && mRedrawn[r]) msep(r);   // row text was painted after its separator
@@ -4861,6 +5081,7 @@ static void hostDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
 // ---- Delete host window: keys ----
 static void beginDelete(int idx) {
   if (connCount == 0) { snprintf(mmsg, sizeof mmsg, "No connections to delete"); return; }
+  setBase();
   delIdx = (idx >= 0 && idx < connCount) ? idx : 0;
   dscroll = 0;                           // drawDelDlg scrolls to the selection
   mstate = M_DELDLG;
@@ -4936,7 +5157,7 @@ static void wifiDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
     return;
   }
   wfMsg[0] = 0;
-  if (k.vk == VK_ESCAPE || hot) { mstate = M_CONN; return; }
+  if (k.vk == VK_ESCAPE || hot) { mstate = mbase; return; }
   if (k.vk == VK_F2) { wfShow = !wfShow; return; }
   if (fieldMove(&wfSel, WF_COUNT, k)) return;
   bool space = (k.ASCII == ' ');
@@ -4965,7 +5186,7 @@ static void wifiDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
       strlcpy(wfMsg, "Saved WiFi network forgotten", sizeof wfMsg); wfMsgBad = false;
       wfSel = WF_SCAN;
       break;
-    case WF_CANCEL:  mstate = M_CONN; break;
+    case WF_CANCEL:  mstate = mbase; break;
   }
 }
 
@@ -4991,7 +5212,7 @@ static void scanDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
 }
 
 static void pwDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
-  if (k.vk == VK_ESCAPE || hot) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = M_CONN; return; }
+  if (k.vk == VK_ESCAPE || hot) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = mbase; return; }
   if ((int32_t)(millis() - pwWaitUntil) < 0) return;   // a short wait after a wrong password
   pwErr[0] = 0;
   if (k.vk == VK_F2) { pwShow = !pwShow; return; }
@@ -5001,7 +5222,7 @@ static void pwDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
   bool go = enter || (k.ASCII == ' ' && pwSel != PW_PASS);
   if (pwSel == PW_PASS && !enter) { fieldType(pwTry, 63, k); return; }
   if (!go) return;
-  if (pwSel == PW_CANCEL) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = M_CONN; return; }
+  if (pwSel == PW_CANCEL) { gateHave = false; memset(pwTry, 0, sizeof pwTry); mstate = mbase; return; }
   bool ok = admCheckPassword(pwTry);
   memset(pwTry, 0, sizeof pwTry);
   if (!ok) {
@@ -5011,12 +5232,12 @@ static void pwDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
     return;
   }
   cfgUnlocked = true;
-  mstate = M_CONN;
+  mstate = mbase;
   if (gateHave) { gateHave = false; menuKey(gateKey); }   // now do what was asked
 }
 
 static void admDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
-  if (k.vk == VK_ESCAPE || hot) { memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain); mstate = M_CONN; return; }
+  if (k.vk == VK_ESCAPE || hot) { memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain); mstate = mbase; return; }
   apErr[0] = 0;
   if (k.vk == VK_F2) { apShow = !apShow; return; }
   if (fieldMove(&apSel, AP_COUNT, k)) return;
@@ -5031,7 +5252,7 @@ static void admDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
       break;
   }
   if (!(enter || (space && apSel >= AP_SAVE))) return;
-  if (apSel == AP_CANCEL) { memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain); mstate = M_CONN; return; }
+  if (apSel == AP_CANCEL) { memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain); mstate = mbase; return; }
   const char* err;
   int bad = apCheck(apPw, apAgain, &err);
   if (bad >= 0) { strlcpy(apErr, err, sizeof apErr); apSel = bad; return; }
@@ -5039,7 +5260,7 @@ static void admDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
   snprintf(mmsg, sizeof mmsg, apPw[0] ? "SSH admin password set - log in as admin on port 22"
                                       : "Admin password removed - SSH admin server off");
   memset(apPw, 0, sizeof apPw); memset(apAgain, 0, sizeof apAgain);
-  mstate = M_CONN;
+  mstate = mbase;
 }
 
 // ---- keys ----
@@ -5048,127 +5269,81 @@ static void menuKey(const VirtualKeyItem& k) {
   if (mstate != M_CONNECTING) mmsg[0] = 0;
   bool enter = (k.vk == VK_RETURN || k.vk == VK_KP_ENTER);
   bool hot = (KALT(k) && k.vk == VK_F12);
-
-  if (aspectPending && mstate == M_CONN) {
-    bool another = (csel == connCount + 9) && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter);
-    if (k.ASCII == 'y' || k.ASCII == 'Y') {
-      aspectPending = false;
-      prefs.putUChar("aspect", cfgAspect);
-      snprintf(mmsg, sizeof mmsg, "Display aspect saved: %s", ASPECT_NAME[cfgAspect]);
-      return;
-    }
-    if (!another) { revertAspect(); return; }
-  }
+  bool f3 = (k.vk == VK_F3 && !KALT(k)) || k.vk == VK_ESCAPE;   // F3=Exit, Esc does the same
 
   switch (mstate) {
-    case M_CONN: {
-      int total = connCount + MENU_FIXED + (sessionUp ? 2 : 0);
-      if (csel >= total) csel = total - 1;
-      if (k.vk == VK_ESCAPE || hot) { if (sessionUp) closeMenu(); return; }
-      // With an admin password set, a key that would change a setting first
-      // asks for the password (once per boot), then runs.
-      if (cfgLocked() && cfgKey(csel - connCount, k.ASCII, enter, k.vk == VK_LEFT || k.vk == VK_RIGHT, k.vk == VK_DELETE)) {
-        askUnlock(k);
-        return;
+    case M_CONN: {                       // host list
+      if (csel >= connCount) csel = connCount ? connCount - 1 : 0;
+      if (hot) { mstate = M_SETUP; ssel = 0; return; }
+      if (f3) { if (sessionUp) closeMenu(); return; }
+      // With an admin password set, adding, editing or deleting a host first
+      // asks for it (once per boot), then the key runs.
+      if (cfgLocked() && hostKeyNeedsPw(k.ASCII, k.vk == VK_DELETE, connCount > 0)) { askUnlock(k); return; }
+      if (connCount && k.vk == VK_UP) csel = (csel + connCount - 1) % connCount;
+      else if (connCount && k.vk == VK_DOWN) csel = (csel + 1) % connCount;
+      else if (k.vk == VK_HOME || k.vk == VK_PAGEUP) csel = 0;
+      else if (connCount && (k.vk == VK_END || k.vk == VK_PAGEDOWN)) csel = connCount - 1;
+      else if (k.ASCII == 'a' || k.ASCII == 'A') beginEdit(-1);
+      else if ((k.ASCII == 'e' || k.ASCII == 'E') && connCount) beginEdit(csel);
+      else if (k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') beginDelete(csel);
+      else if (enter) { if (connCount) connectTo(csel); else beginEdit(-1); }
+      break;
+    }
+
+    case M_SETUP: {                      // Setup and Utility
+      int n = suCount();
+      if (ssel >= n) ssel = n - 1;
+      if (f3 || hot) { if (sessionUp) closeMenu(); else mstate = M_CONN; return; }
+      if (k.vk == VK_UP) ssel = (ssel + n - 1) % n;
+      else if (k.vk == VK_DOWN || k.vk == VK_TAB) ssel = (ssel + 1) % n;
+      else if (k.vk == VK_HOME) ssel = 0;
+      else if (k.vk == VK_END) ssel = n - 1;
+      else if (enter) {
+        if (cfgLocked() && setupItemNeedsPw(ssel)) { askUnlock(k); return; }
+        switch (ssel) {
+          case SU_DISPLAY:    openCustom(0); break;
+          case SU_SOUND:      openCustom(1); break;
+          case SU_WIFI:       openWifiDlg(); break;
+          case SU_PASSWORD:   openAdmDlg(); break;
+          case SU_AIDMAP:     mstate = M_AIDMAP; break;
+          case SU_KEYS:       mstate = M_KEYS; break;
+          case SU_HELP:       mstate = M_HELP; break;
+          case SU_HOSTS:      mstate = M_CONN; break;
+          case SU_RESUME:     closeMenu(); return;
+          case SU_DISCONNECT: disconnectSession(); ssel = SU_HOSTS; break;
+        }
       }
-      if (csel == connCount + 5 && (k.vk == VK_LEFT || k.vk == VK_RIGHT)) {
-        adjustVolumePercent(cfgBellVolume, k.vk == VK_RIGHT ? 1 : -1);
-        prefs.putUChar("bellv", cfgBellVolume);
-        startChime();  // audition the new bell level immediately
-        snprintf(mmsg, sizeof mmsg, "Bell volume: %u%%", (unsigned)cfgBellVolume);
-      }
-      else if (csel == connCount + 6 && (k.vk == VK_LEFT || k.vk == VK_RIGHT)) {
-        adjustVolumePercent(cfgKeyClickVolume, k.vk == VK_RIGHT ? 1 : -1);
-        prefs.putUChar("kcv", cfgKeyClickVolume);
-        previewKeyClick();
-        snprintf(mmsg, sizeof mmsg, "Key click volume: %u%%", (unsigned)cfgKeyClickVolume);
-      }
-      else if (csel == connCount + 7 && (k.vk == VK_LEFT || k.vk == VK_RIGHT)) {
-        if (k.vk == VK_LEFT) cfgKeyClickHz = (cfgKeyClickHz <= 100) ? 2000 : (uint16_t)(cfgKeyClickHz - 50);
-        else cfgKeyClickHz = (cfgKeyClickHz >= 2000) ? 100 : (uint16_t)(cfgKeyClickHz + 50);
-        prefs.putUShort("kcfreq", cfgKeyClickHz);
-        previewKeyClick();
-        snprintf(mmsg, sizeof mmsg, "Key click frequency: %u Hz", (unsigned)cfgKeyClickHz);
-      }
-      else if (csel == connCount + 8 && (k.vk == VK_LEFT || k.vk == VK_RIGHT)) {
-        if (k.vk == VK_LEFT) cfgKeyClickMs = (cfgKeyClickMs <= 2) ? 20 : (uint8_t)(cfgKeyClickMs - 1);
-        else cfgKeyClickMs = (cfgKeyClickMs >= 20) ? 2 : (uint8_t)(cfgKeyClickMs + 1);
-        prefs.putUChar("kcdur", cfgKeyClickMs);
-        previewKeyClick();
-        snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
-      }
-      else if (csel == connCount + 9 && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter)) {
-        // Next/previous aspect. 4:3 is the standard 640x480 mode that every
-        // monitor shows, so it is saved at once. A wide mode might not be
-        // shown at all, so it is kept only when confirmed with Y (any other
-        // key, or 12 s, goes back) - a dark screen then fixes itself.
-        uint8_t was = cfgAspect;
-        cfgAspect = (cfgAspect + (k.vk == VK_LEFT ? 2 : 1)) % 3;
-        if (!aspectPending) aspectPrev = was;
-        setAspectMode(cfgAspect);
-        if (cfgAspect == 0) {
+      break;
+    }
+
+    case M_CUSTOM: {                     // Customization: arrows move, SPACEBAR selects
+      const CzItem& c = CZ[czItem];
+      // A wide aspect waits for Y. Moving along the aspect line and choosing
+      // another aspect keep it waiting; any other key goes back first.
+      if (aspectPending) {
+        if (k.ASCII == 'y' || k.ASCII == 'Y') {
           aspectPending = false;
           prefs.putUChar("aspect", cfgAspect);
           snprintf(mmsg, sizeof mmsg, "Display aspect saved: %s", ASPECT_NAME[cfgAspect]);
-        } else {
-          aspectPending = true; aspectDeadline = millis() + 12000;
-          snprintf(mmsg, sizeof mmsg, "%s - press Y within 12 s to keep it", ASPECT_NAME[cfgAspect]);
+          return;
         }
+        bool onAspect = (czItem == CZ_ASPECT) && (k.vk == VK_LEFT || k.vk == VK_RIGHT || k.ASCII == ' ');
+        if (!onAspect) revertAspect();
       }
-      else if (csel == connCount + 4 && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter)) {
-        cfgFont = (cfgFont + (k.vk == VK_LEFT ? 2 : 1)) % 3;
-        prefs.putUChar("termfont", cfgFont);
-        layoutFonts();
-        snprintf(mmsg, sizeof mmsg, "Terminal font: %s", fontName());
+      if (f3 || hot) { mstate = M_SETUP; return; }
+      if (k.vk == VK_UP || k.vk == VK_DOWN || k.vk == VK_TAB) {
+        int dir = (k.vk == VK_UP || (k.vk == VK_TAB && k.SHIFT)) ? -1 : 1;
+        int nx = czStep(czItem, dir);
+        if (nx != czItem) { czItem = nx; czCol = czGet(czItem); }   // cursor lands on the current value
       }
-      else if (k.vk == VK_UP) csel = (csel + total - 1) % total;
-      else if (k.vk == VK_DOWN) csel = (csel + 1) % total;
-      else if (k.ASCII == 'a' || k.ASCII == 'A') beginEdit(-1);
-      else if ((k.ASCII == 'e' || k.ASCII == 'E') && csel < connCount) beginEdit(csel);
-      else if (k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') beginDelete(csel < connCount ? csel : 0);
-      else if (k.ASCII == 'w' || k.ASCII == 'W') openWifiDlg();
-      else if (k.ASCII == 'k' || k.ASCII == 'K') mstate = M_KEYS;
-      else if (k.vk == VK_F1) mstate = M_HELP;
-      else if (enter) {
-        if (csel < connCount) { connectTo(csel); return; }
-        switch (csel - connCount) {
-          case 0: beginEdit(-1); break;
-          case 1:
-            beginDelete(0);
-            break;
-          case 2: openWifiDlg(); break;
-          case 3:
-            cfgRows = (cfgRows == 24) ? 32 : (cfgRows == 32) ? 43 : 24;
-            prefs.putUChar("rows", (uint8_t)cfgRows);
-            snprintf(mmsg, sizeof mmsg, "Screen size takes effect with the next connection");
-            break;
-          case 5:
-            cfgAlarm = cfgAlarm ? 0 : 1;
-            prefs.putUChar("alarm", (uint8_t)cfgAlarm);
-            if (cfgAlarm == 0) startChime();                 // let the user hear the bell
-            snprintf(mmsg, sizeof mmsg, cfgAlarm ? "Alarm: the screen will flash" : "Alarm: bell on");
-            break;
-          case 6:
-            cfgKeyClick = !cfgKeyClick;
-            prefs.putBool("keyclick", cfgKeyClick);
-            snprintf(mmsg, sizeof mmsg, "Key click %s", cfgKeyClick ? "on" : "off");
-            break;
-          case 7:
-            cfgKeyClickHz = (cfgKeyClickHz >= 2000) ? 100 : (uint16_t)(cfgKeyClickHz + 50);
-            prefs.putUShort("kcfreq", cfgKeyClickHz);
-            snprintf(mmsg, sizeof mmsg, "Key click frequency: %u Hz", (unsigned)cfgKeyClickHz);
-            break;
-          case 8:
-            cfgKeyClickMs = (cfgKeyClickMs >= 20) ? 2 : (uint8_t)(cfgKeyClickMs + 1);
-            prefs.putUChar("kcdur", cfgKeyClickMs);
-            snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
-            break;
-          case 10: openAdmDlg(); break;
-          case 11: mstate = M_AIDMAP; break;
-          case 12: mstate = M_KEYS; break;
-          case 13: closeMenu(); return;
-          case 14: disconnectSession(); break;
-        }
+      else if (k.vk == VK_LEFT)  { if (czCol > 0) czCol--; }
+      else if (k.vk == VK_RIGHT) { if (czCol < c.n - 1) czCol++; }
+      else if (k.vk == VK_HOME)  { czItem = czFirst(c.page); czCol = czGet(czItem); }
+      else if ((k.vk == VK_F8 && !KALT(k)) || k.vk == VK_PAGEDOWN) { if (c.page < CZ_PAGES - 1) openCustom(c.page + 1); }
+      else if ((k.vk == VK_F7 && !KALT(k)) || k.vk == VK_PAGEUP)   { if (c.page > 0) openCustom(c.page - 1); }
+      else if (k.ASCII == ' ') {
+        if (cfgLocked()) { askUnlock(k); return; }
+        czSet(czItem, czCol);
       }
       break;
     }
@@ -5194,21 +5369,21 @@ static void menuKey(const VirtualKeyItem& k) {
       break;
 
     case M_KEYS:                       // keyboard map: any key goes back
-      mstate = M_CONN;
+      mstate = M_SETUP;
       break;
 
     case M_HELP:                       // help screen: any key goes back
-      mstate = M_CONN;
+      mstate = M_SETUP;
       break;
 
     case M_AIDMAP:                     // AID key mapping: changes are saved at once
-      if (k.vk == VK_ESCAPE || hot) mstate = M_CONN;
+      if (f3 || hot) mstate = M_SETUP;
       else if (k.vk == VK_UP) asel = (asel + AK_COUNT - 1) % AK_COUNT;
       else if (k.vk == VK_DOWN) asel = (asel + 1) % AK_COUNT;
       else if (k.vk == VK_PAGEUP) asel = max(0, asel - 10);
       else if (k.vk == VK_PAGEDOWN) asel = min(AK_COUNT - 1, asel + 10);
-      else if (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter) {
-        keyAid[asel] = (keyAid[asel] + (k.vk == VK_LEFT ? AIDC_COUNT - 1 : 1)) % AIDC_COUNT;
+      else if (k.ASCII == ' ' || enter || k.vk == VK_BACKSPACE) {   // next AID; Backspace: previous
+        keyAid[asel] = (keyAid[asel] + (k.vk == VK_BACKSPACE ? AIDC_COUNT - 1 : 1)) % AIDC_COUNT;
         saveKeymap();
         snprintf(mmsg, sizeof mmsg, "%s now sends %s", AK_NAME[asel], keyAid[asel] ? AIDC_NAME[keyAid[asel]] : "nothing");
       } else if (k.ASCII == 'd' || k.ASCII == 'D') {
@@ -5245,7 +5420,7 @@ static void menuTick() {
              (unsigned long)((aspectDeadline - millis() + 999) / 1000));
     menuDirty = true;
   }
-  if (mstate == M_CONN || mstate == M_WIFI) {         // redraw when WiFi/session state changes
+  {                                                  // redraw when WiFi/session state changes (status line)
     uint32_t sig = (uint32_t)WiFi.status() | (sessionUp ? 0x100 : 0);
     if (sig != lastSig) { lastSig = sig; menuDirty = true; }
   }
@@ -5280,9 +5455,8 @@ static void menuTick() {
       strlcpy(cfgSsid, pendSsid, sizeof cfgSsid);
       strlcpy(cfgPass, pendPass, sizeof cfgPass);
       saveWifiConfig();
-      snprintf(mmsg, sizeof mmsg, "Connected to %s - add a connection (press A)", cfgSsid);
-      mstate = M_CONN; menuDirty = true;
-      if (connCount > 0) autoConnect();   // WiFi is set up: go straight to the last-used (or first) connection
+      snprintf(mmsg, sizeof mmsg, "Connected to %.32s - pick a host or press A", cfgSsid);
+      mstate = M_CONN; menuDirty = true;  // the host list: the user picks where to go
     } else if (el > 20000 || (el > 2500 && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL))) {
       WiFi.disconnect(); netLastTry = 0;
       mstate = M_WIFI;
@@ -5477,12 +5651,19 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.0.5 build 69 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.1.0 build 70 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
   prefs.begin("tn3270", false);
   loadConfig();
+#ifdef ESP3270_CLEAR_ADMIN_PW
+  // Service build only (compiled with -DESP3270_CLEAR_ADMIN_PW): forget the
+  // admin password at every boot, so it can be set again from scratch.
+  // Flash a normal build afterwards; it keeps whatever is set then.
+  admSetPassword("");
+  Serial.println("service build: admin password cleared");
+#endif
 
   Serial.printf("PSRAM: %u bytes, free heap: %u\n", (unsigned)ESP.getPsramSize(), (unsigned)ESP.getFreeHeap());
 
@@ -5562,7 +5743,8 @@ void setup() {
   } else if (crashed) {                    // last run crashed: don't auto-connect
     openMenu();
     snprintf(mmsg, sizeof mmsg, "Restarted after a crash - pick a connection");
-  } else if (!autoConnect()) {             // normally: straight to the last-used (or first) connection
+  } else {                                 // normally: the host list, the last-used host selected
+    if (lastConn >= 0 && lastConn < connCount) csel = lastConn;
     openMenu();
   }
   Serial.println("setup done");
@@ -6753,6 +6935,7 @@ static void aidsKey(const VirtualKeyItem& k) {
 // ---- cursor and field marking (Alt+F3) ----
 // Three settings, saved at once; the 3270 screen shows them when the window closes.
 static int curSel = 0;
+static bool curLockedMsg = false;       // a change was refused: settings are locked
 
 static void drawCursorWin() {
   const int fh = popFontH, lh = fh + 6, w = 50 * CELL_W, h = (fh + 8) + 3 * lh + 2 * lh + 8;
@@ -6770,7 +6953,8 @@ static void drawCursorWin() {
   }
   canvas.setBrushColor(Color::Black);
   canvas.setPenColor(Color::BrightGreen);
-  canvas.drawText(x + 8, ty + 3 * lh + 6, "Up/Down: choose   Left/Right/Enter: change");
+  canvas.drawText(x + 8, ty + 3 * lh + 6, curLockedMsg ? "Locked: unlock in Alt+F12 Setup first  "
+                                                       : "Up/Down: choose   SPACEBAR: change     ");
   canvas.drawText(x + 8, ty + 4 * lh + 2, "Esc or Alt+F3: close");
 }
 
@@ -6778,7 +6962,10 @@ static void cursorKey(const VirtualKeyItem& k) {
   if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
   if (k.vk == VK_UP) curSel = (curSel + 2) % 3;
   else if (k.vk == VK_DOWN) curSel = (curSel + 1) % 3;
-  else if (k.vk == VK_LEFT || k.vk == VK_RIGHT || k.vk == VK_RETURN || k.vk == VK_KP_ENTER) {
+  else if (k.ASCII == ' ' || k.vk == VK_RETURN || k.vk == VK_KP_ENTER) {
+    // An admin password, while not yet typed this boot, locks these too.
+    curLockedMsg = cfgLocked();
+    if (curLockedMsg) { ovDirty = true; return; }
     if (curSel == 0) { cfgCurShape ^= 1; prefs.putUChar("curshape", cfgCurShape); }
     if (curSel == 1) { cfgCurBlink = !cfgCurBlink; prefs.putBool("curblink", cfgCurBlink); }
     if (curSel == 2) { cfgFieldDots = !cfgFieldDots; prefs.putBool("fdots", cfgFieldDots); }
@@ -7293,7 +7480,7 @@ static void admExec(char* line) {
       saveConns();
       if (lastConn == n - 1) lastConn = -1; else if (lastConn > n - 1) lastConn--;
       prefs.putChar("last", (int8_t)lastConn);
-      if (csel >= connCount + MENU_FIXED) csel = 0;
+      if (csel >= connCount) csel = 0;
     }
   }
   else if (!strcmp(c, "set")) {
@@ -7565,7 +7752,7 @@ void loop() {
   }
 
   if (menuMode) {
-    if (mstate == M_CONN || mstate == M_DELCONF || mstate == M_DELDLG) wifiService();   // retry WiFi only on the connection screens (never while scanning / typing a password)
+    if (isBase(mstate) || mstate == M_DELCONF || mstate == M_DELDLG) wifiService();   // retry WiFi only on the connection screens (never while scanning / typing a password)
     menuTick();
     delay(2);
     return;
