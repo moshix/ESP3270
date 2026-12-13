@@ -133,6 +133,7 @@
 // function it has here and how that function is coloured.
 enum { KF_NONE, KF_AID, KF_EDIT, KF_RESET };
 struct KeyCap { uint8_t q; const char* name; const char* fn; uint8_t kind; };
+struct GmRect { int16_t x, y, w, h; bool on; };   // game: last drawn rectangle of an object
 
 using namespace fabgl;
 
@@ -402,7 +403,7 @@ static uint32_t netTx = 0;          // bytes sent to the host this session
 static uint32_t netLastRxAt = 0;    // millis() of the last byte received (0 = none yet)
 static bool     netTxFailed = false; // a send was cut short: the session is broken
 // Pop-up windows over the 3270 screen: Alt+F11 session info, Alt+F10 calculator.
-enum { OV_NONE, OV_INFO, OV_CALC, OV_PING, OV_AIDS, OV_CURSOR };
+enum { OV_NONE, OV_INFO, OV_CALC, OV_PING, OV_AIDS, OV_CURSOR, OV_GAME };
 // Alt+F8: full-screen VT100 telnet session beside the 3270 session.
 static bool vtMode = false;          // the VT100 screen is shown
 enum { VP_TELNET, VP_SSH };           // VT100 screen session kinds (Alt+F8 / Alt+F6)
@@ -3342,6 +3343,7 @@ static void handleKey(const VirtualKeyItem& k) {
   if (KALT(k) && k.vk == VK_F6) { enterVt(VP_SSH); return; }
   if (KALT(k) && k.vk == VK_F9) { if (overlay == OV_PING) closeOverlay(); else openOverlay(OV_PING); return; }
   if (KALT(k) && k.vk == VK_F11) { if (overlay == OV_INFO) closeOverlay(); else openOverlay(OV_INFO); return; }
+  if (KALT(k) && k.vk == VK_F1) { if (overlay == OV_GAME) closeOverlay(); else openOverlay(OV_GAME); return; }
   if (KALT(k) && k.vk == VK_F2) { if (overlay == OV_AIDS) closeOverlay(); else openOverlay(OV_AIDS); return; }
   if (KALT(k) && k.vk == VK_F3) { if (overlay == OV_CURSOR) closeOverlay(); else openOverlay(OV_CURSOR); return; }
   if (KALT(k) && k.vk == VK_F10) { if (overlay == OV_CALC) closeOverlay(); else openOverlay(OV_CALC); return; }
@@ -4324,6 +4326,7 @@ static void drawMenu() {
     case M_HELP: {
       // Every line stays well inside 79 columns.
       static const char* const help[] = {
+        "Alt+F1    Drone Picket - a small shooter game (Esc quits, P pauses)",
         "Alt+F2    AID keypad: pick any 3270 AID key with the arrows, Enter sends it",
         "Alt+F3    Cursor: green block or underscore, blinking; dots in input fields",
         "Alt+F6    SSH client (VT100). Alt+F6 again: back to 3270, twice: close",
@@ -4338,7 +4341,7 @@ static void drawMenu() {
         "The 3270, telnet and SSH sessions keep running behind every window.",
       };
       for (int i = 0; i < (int)(sizeof help / sizeof help[0]); i++)
-        mline(3 + i, help[i], i < 8 ? Color::White : Color::BrightCyan);
+        mline(3 + i, help[i], i < 9 ? Color::White : Color::BrightCyan);
       mline(MROW_HELP, "Any key: back");
       msep(3); msep(MROW_HELP);
       break;
@@ -4387,7 +4390,7 @@ static void drawMenu() {
         l0, l1, l2,
         "Tab / Shift+Tab = next / previous field      Home = first input field",
         "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
-        "Alt+ F2 AIDs F3 cursor F6 ssh F8 telnet F9 ping F10 calc F11 info F12 setup",
+        "Alt: F1 game F2 AID F3 cursor F6 ssh F8 tel F9 ping F10 calc F11 info F12 menu",
       };
       for (int i = 0; i < 6 && r + i < MROW_HELP; i++) mline(r + i, legend[i], Color::White);
       if (r > 2) msep(r);
@@ -6041,9 +6044,9 @@ static void vtKey(const VirtualKeyItem& k) {
   // The other Alt+F keys belong to the terminal, never to the host: Alt+F2,
   // F3, F9, F10, F11 and F12 switch to the 3270 screen and open their window
   // or the setup menu there (the telnet/SSH session keeps running); the
-  // unassigned ones (F1, F4, F5, F7) do nothing.
+  // unassigned ones (F4, F5, F7) do nothing. Alt+F1 opens the game.
   if (KALT(k) && k.vk >= VK_F1 && k.vk <= VK_F12) {
-    if (k.vk == VK_F2 || k.vk == VK_F3 || (k.vk >= VK_F9 && k.vk <= VK_F12)) { leaveVt(); handleKey(k); }
+    if (k.vk == VK_F1 || k.vk == VK_F2 || k.vk == VK_F3 || (k.vk >= VK_F9 && k.vk <= VK_F12)) { leaveVt(); handleKey(k); }
     return;
   }
   if (vtStage < VT_SESSION) {            // host / port (/ user) form
@@ -6203,6 +6206,267 @@ static void cursorKey(const VirtualKeyItem& k) {
   ovDirty = true;
 }
 
+// ---- Drone Picket (Alt+F1) ----
+// A small original fixed-shooter in a pop-up window. The player's gunship
+// moves along the bottom; a formation of geometric drones sways overhead,
+// sends single drones on curving dives and drops plasma pulses. Clear the
+// formation for the next, faster wave. The 3270 / telnet / SSH sessions keep
+// running underneath, like with every other pop-up.
+//
+// Drawing: no full-window clear per frame (that flickers). Every object
+// remembers the rectangle it was drawn in; each frame erases the old
+// rectangle of whatever moved and draws it again at the new place.
+constexpr int GM_COLS = 8, GM_ROWS = 3, GM_DRONES = GM_COLS * GM_ROWS;
+constexpr int GM_SHOTS = 3, GM_PULSES = 6;
+constexpr uint32_t GM_FRAME_MS = 33;    // ~30 frames per second
+
+struct GmDrone {
+  bool alive; uint8_t state;            // 0 in formation, 1 diving, 2 flying back
+  float x, y, t;                        // position (top-left), dive time
+  GmRect last;
+};
+struct GmShot { bool on; float x, y; GmRect last; };
+
+static GmDrone gmD[GM_DRONES];
+static GmShot  gmShot[GM_SHOTS], gmPulse[GM_PULSES];
+static float   gmPx;                    // player x (left edge)
+static GmRect  gmPlast;
+static int     gmScore, gmWave, gmShips, gmLeft;   // gmLeft = drones still alive
+static bool    gmOver, gmPaused;
+static uint32_t gmLast, gmFrame, gmHitUntil;       // gmHitUntil: player blinks after a hit
+static int     gmX0, gmY0, gmX1, gmY1;  // play area inside the window (inclusive)
+static int     gmHud[3] = {-1, -1, -1};             // score / wave / ships last shown
+
+constexpr int GM_PW = 26, GM_PH = 14;   // player ship size
+constexpr int GM_DW = 18, GM_DH = 12;   // drone size
+
+static float gmRand() { return (esp_random() & 0xFFFF) / 65535.0f; }
+
+static void gmErase(GmRect& r) {
+  if (!r.on) return;
+  canvas.setBrushColor(Color::Black);
+  canvas.fillRectangle(r.x, r.y, r.x + r.w - 1, r.y + r.h - 1);
+  r.on = false;
+}
+
+// Formation slot of drone i at the current frame: the whole formation sways
+// left and right on a sine; a drone that is diving still owns its slot.
+static void gmSlot(int i, float& sx, float& sy) {
+  int c = i % GM_COLS, r = i / GM_COLS;
+  int span = (GM_COLS - 1) * 46 + GM_DW;
+  float sway = sinf(gmFrame * (0.018f + 0.003f * gmWave)) * ((gmX1 - gmX0 - span) / 2 - 4);
+  sx = gmX0 + (gmX1 - gmX0 - span) / 2 + sway + c * 46;
+  sy = gmY0 + 26 + r * 30;
+}
+
+static void gmNewWave() {
+  for (int i = 0; i < GM_DRONES; i++) {
+    gmD[i].alive = true; gmD[i].state = 0; gmD[i].t = 0;
+    gmSlot(i, gmD[i].x, gmD[i].y);
+  }
+  for (auto& p : gmPulse) p.on = false;
+  gmLeft = GM_DRONES;
+}
+
+static void gmReset() {
+  gmScore = 0; gmWave = 1; gmShips = 3; gmOver = false; gmPaused = false;
+  gmFrame = 0; gmHitUntil = 0;
+  gmPx = (gmX0 + gmX1) / 2 - GM_PW / 2;
+  for (auto& s : gmShot) s.on = false;
+  gmNewWave();
+}
+
+// Shapes are built from rectangles only (cheap for FabGL, no path buffers).
+static void gmDrawPlayer(int x, int y) {
+  canvas.setBrushColor(Color::BrightGreen);
+  canvas.fillRectangle(x, y + 9, x + GM_PW - 1, y + GM_PH - 1);        // hull
+  canvas.fillRectangle(x + 7, y + 4, x + GM_PW - 8, y + 8);             // cabin
+  canvas.fillRectangle(x + 11, y, x + 14, y + 3);                       // gun
+  canvas.setBrushColor(Color::Green);
+  canvas.fillRectangle(x + 2, y + 6, x + 4, y + 8);                     // wing tips
+  canvas.fillRectangle(x + GM_PW - 5, y + 6, x + GM_PW - 3, y + 8);
+}
+
+static void gmDrawDrone(int x, int y, int row) {
+  switch (row) {
+    case 0:                              // top row: magenta diamond
+      canvas.setBrushColor(Color::BrightMagenta);
+      canvas.fillRectangle(x + 6, y, x + 11, y + 1);
+      canvas.fillRectangle(x + 2, y + 2, x + 15, y + 9);
+      canvas.fillRectangle(x + 6, y + 10, x + 11, y + 11);
+      canvas.setBrushColor(Color::Black);
+      canvas.fillRectangle(x + 7, y + 4, x + 10, y + 7);
+      break;
+    case 1:                              // middle row: cyan ring with a core
+      canvas.setPenColor(Color::BrightCyan);
+      canvas.drawRectangle(x, y + 1, x + GM_DW - 1, y + GM_DH - 2);
+      canvas.drawRectangle(x + 1, y + 2, x + GM_DW - 2, y + GM_DH - 3);
+      canvas.setBrushColor(Color::BrightCyan);
+      canvas.fillRectangle(x + 7, y + 4, x + 10, y + 7);
+      break;
+    default:                             // bottom row: red twin-pod
+      canvas.setBrushColor(Color::BrightRed);
+      canvas.fillRectangle(x, y + 2, x + 4, y + 11);
+      canvas.fillRectangle(x + GM_DW - 5, y + 2, x + GM_DW - 1, y + 11);
+      canvas.fillRectangle(x + 5, y + 5, x + GM_DW - 6, y + 8);
+      break;
+  }
+}
+
+static void gmHudDraw(bool force) {
+  if (!force && gmHud[0] == gmScore && gmHud[1] == gmWave && gmHud[2] == gmShips) return;
+  gmHud[0] = gmScore; gmHud[1] = gmWave; gmHud[2] = gmShips;
+  char b[64];
+  snprintf(b, sizeof b, " Score %06d    Wave %-3d    Ships %d ", gmScore, gmWave, gmShips);
+  canvas.setBrushColor(Color::Black);
+  canvas.setPenColor(Color::BrightWhite);
+  canvas.drawText(gmX0, gmY0, b);
+}
+
+static void gmCentre(int y, const char* t, Color c) {
+  canvas.setBrushColor(Color::Black);
+  canvas.setPenColor(c);
+  canvas.drawText((gmX0 + gmX1) / 2 - (int)strlen(t) * CELL_W / 2, y, t);
+}
+
+static void gmDrawAll() {
+  const int w = 600, h = min(vpH - 16, 440);
+  int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
+  int ty = ovFrame(x, y, w, h, "Drone Picket   Left/Right move  Space fire  P pause  Esc quit");
+  gmX0 = x + 6; gmX1 = x + w - 7; gmY0 = ty; gmY1 = y + h - 6;
+  static bool first = true;
+  if (first) { first = false; gmReset(); }
+  // everything is redrawn from scratch: forget what was on screen
+  for (auto& d : gmD) d.last.on = false;
+  for (auto& s : gmShot) s.last.on = false;
+  for (auto& p : gmPulse) p.last.on = false;
+  gmPlast.on = false;
+  gmHudDraw(true);
+}
+
+static void gmShowOver() {
+  gmCentre((gmY0 + gmY1) / 2 - 10, "GAME OVER", Color::BrightRed);
+  gmCentre((gmY0 + gmY1) / 2 + 10, "Enter: play again   Esc: back to the terminal", Color::White);
+}
+
+static bool gmHit(float ax, float ay, int aw, int ah, float bx, float by, int bw, int bh) {
+  return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+}
+
+static void gmStep() {
+  if (gmOver || gmPaused) return;
+  gmFrame++;
+  const float speed = 1.0f + 0.15f * (gmWave - 1);
+
+  // player: held keys, so movement is smooth (key-down events alone would stutter)
+  auto kb = ps2.keyboard();
+  if (kb->isVKDown(VK_LEFT))  gmPx -= 5;
+  if (kb->isVKDown(VK_RIGHT)) gmPx += 5;
+  gmPx = constrain(gmPx, (float)gmX0, (float)(gmX1 - GM_PW + 1));
+  const float py = gmY1 - GM_PH;
+
+  // player shots fly up
+  for (auto& s : gmShot) if (s.on) { s.y -= 9; if (s.y < gmY0 + 14) s.on = false; }
+
+  // drones: formation, dive, return
+  for (int i = 0; i < GM_DRONES; i++) {
+    GmDrone& d = gmD[i];
+    if (!d.alive) continue;
+    float sx, sy; gmSlot(i, sx, sy);
+    if (d.state == 0) {
+      d.x = sx; d.y = sy;
+      // now and then a drone leaves the formation and dives (more often each wave)
+      if (gmRand() < 0.0012f * speed * (1 + (GM_DRONES - gmLeft) / 6)) { d.state = 1; d.t = 0; }
+    } else if (d.state == 1) {           // dive: down, curving towards the player
+      d.t += 1;
+      float target = gmPx + GM_PW / 2 - GM_DW / 2;
+      d.x += constrain((target - d.x) * 0.03f, -3.0f, 3.0f) + sinf(d.t * 0.12f) * 2.2f;
+      d.y += 2.4f * speed;
+      if (d.y > gmY1) { d.y = gmY0 + 14; d.state = 2; }   // off the bottom: come back from the top
+    } else {                             // fly back into the slot
+      d.x += constrain(sx - d.x, -4.0f, 4.0f);
+      d.y += constrain(sy - d.y, -3.0f, 3.0f);
+      if (fabsf(sx - d.x) < 2 && fabsf(sy - d.y) < 2) d.state = 0;
+    }
+    // drop a pulse now and then (divers fire more)
+    if (gmRand() < (d.state == 1 ? 0.02f : 0.0016f) * speed)
+      for (auto& p : gmPulse) if (!p.on) { p.on = true; p.x = d.x + GM_DW / 2 - 1; p.y = d.y + GM_DH; break; }
+    // shot hits drone
+    for (auto& s : gmShot)
+      if (s.on && gmHit(s.x, s.y, 2, 8, d.x, d.y, GM_DW, GM_DH)) {
+        s.on = false; d.alive = false; gmLeft--;
+        gmScore += (d.state == 1 ? 50 : 10) * (GM_ROWS - i / GM_COLS);   // divers and high rows score more
+        break;
+      }
+    // diver rams the player
+    if (d.alive && millis() > gmHitUntil && gmHit(d.x, d.y, GM_DW, GM_DH, gmPx, py, GM_PW, GM_PH)) {
+      d.alive = false; gmLeft--; gmShips--; gmHitUntil = millis() + 1500;
+    }
+  }
+
+  // pulses fall
+  for (auto& p : gmPulse) if (p.on) {
+    p.y += 4.5f * speed;
+    if (p.y > gmY1) p.on = false;
+    else if (millis() > gmHitUntil && gmHit(p.x, p.y, 3, 7, gmPx, py, GM_PW, GM_PH)) {
+      p.on = false; gmShips--; gmHitUntil = millis() + 1500;
+    }
+  }
+
+  if (gmShips <= 0) { gmShips = 0; gmOver = true; }
+  if (gmLeft <= 0 && !gmOver) { gmWave++; gmNewWave(); }
+
+  // ---- draw: erase what moved, then draw at the new places ----
+  auto place = [](GmRect& r, int x, int y, int w, int h) -> bool {   // true = must draw
+    if (r.on && r.x == x && r.y == y) return false;
+    gmErase(r);
+    r = {(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h, true};
+    return true;
+  };
+  for (int i = 0; i < GM_DRONES; i++) {
+    GmDrone& d = gmD[i];
+    if (!d.alive) { gmErase(d.last); continue; }
+    if (place(d.last, (int)d.x, (int)d.y, GM_DW, GM_DH)) gmDrawDrone((int)d.x, (int)d.y, i / GM_COLS);
+  }
+  for (auto& s : gmShot) {
+    if (!s.on) { gmErase(s.last); continue; }
+    if (place(s.last, (int)s.x, (int)s.y, 2, 8)) {
+      canvas.setBrushColor(Color::BrightWhite);
+      canvas.fillRectangle((int)s.x, (int)s.y, (int)s.x + 1, (int)s.y + 7);
+    }
+  }
+  for (auto& p : gmPulse) {
+    if (!p.on) { gmErase(p.last); continue; }
+    if (place(p.last, (int)p.x, (int)p.y, 3, 7)) {
+      canvas.setBrushColor(Color::BrightMagenta);
+      canvas.fillRectangle((int)p.x, (int)p.y, (int)p.x + 2, (int)p.y + 6);
+    }
+  }
+  // the player blinks for a moment after being hit
+  bool showP = !(millis() < gmHitUntil && (gmFrame / 4) % 2);
+  if (!showP) gmErase(gmPlast);
+  else if (place(gmPlast, (int)gmPx, (int)py, GM_PW, GM_PH)) gmDrawPlayer((int)gmPx, (int)py);
+  gmHudDraw(false);
+  if (gmOver) gmShowOver();
+}
+
+static void gameKey(const VirtualKeyItem& k) {
+  if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
+  if (gmOver) {
+    if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) { gmReset(); ovDirty = true; }
+    return;
+  }
+  if (k.ASCII == 'p' || k.ASCII == 'P') {
+    gmPaused = !gmPaused;
+    if (gmPaused) gmCentre((gmY0 + gmY1) / 2, "PAUSED - P to continue", Color::BrightWhite);
+    else ovDirty = true;                 // redraw the window to remove the text
+    return;
+  }
+  if (k.vk == VK_SPACE)                  // fire: at most GM_SHOTS shots in the air
+    for (auto& s : gmShot)
+      if (!s.on) { s.on = true; s.x = gmPx + GM_PW / 2 - 1; s.y = gmY1 - GM_PH - 8; break; }
+}
+
 static void openOverlay(uint8_t which) {
   if (overlay == OV_PING && which != OV_PING) pingStop();
   overlay = which;
@@ -6226,6 +6490,7 @@ static void overlayKey(const VirtualKeyItem& k) {
   if (overlay == OV_PING) { pingKey(k); return; }
   if (overlay == OV_AIDS) { aidsKey(k); return; }
   if (overlay == OV_CURSOR) { cursorKey(k); return; }
+  if (overlay == OV_GAME) { gameKey(k); return; }
   if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
   char c = 0;
   if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) c = '\r';
@@ -6245,6 +6510,11 @@ static void overlayTick() {
   // the info window shows live counters: refresh once a second
   if (overlay == OV_INFO && now - ovLastDraw > 1000) ovDirty = true;
   if (overlay == OV_PING && pingNew) ovDirty = true;   // new ping output arrived
+  if (overlay == OV_GAME) {             // the game runs at a fixed frame rate
+    if (ovDirty) { ovDirty = false; gmDrawAll(); }
+    if (now - gmLast >= GM_FRAME_MS) { gmLast = now; gmStep(); }
+    return;
+  }
   if (!ovDirty) return;
   ovDirty = false; ovLastDraw = now;
   if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing();

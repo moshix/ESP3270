@@ -32,6 +32,7 @@ Arrow keys	Move cursor
 Alt+F12 / Ctrl+Alt+W	Open connection menu
 Alt+F6 / Alt+F8	SSH / telnet VT100 screen (once: back to 3270, twice quickly: close)
 Alt+F9 / F10 / F11	Ping / RPN calculator / session info
+Alt+F1	Drone Picket: a small original shooter game (Left/Right, Space fires, P pauses, Esc quits); sessions keep running
 Alt+F2	AID keypad: choose any AID key with the arrows, Enter sends it
 Alt+F3	Cursor: green block or underscore, blinking or steady; small dots in empty input-field positions
 AID key mapping	Setup menu: choose which AID each F-key, PgUp/PgDn, Alt+1-3, Esc and right Ctrl sends
