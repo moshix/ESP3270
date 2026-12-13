@@ -4229,13 +4229,22 @@ static void menuKey(const VirtualKeyItem& k) {
         snprintf(mmsg, sizeof mmsg, "Key click duration: %u ms", (unsigned)cfgKeyClickMs);
       }
       else if (csel == connCount + 9 && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter)) {
-        // try the next/previous aspect; it is saved only when confirmed with Y
+        // Next/previous aspect. 4:3 is the standard 640x480 mode that every
+        // monitor shows, so it is saved at once. A wide mode might not be
+        // shown at all, so it is kept only when confirmed with Y (any other
+        // key, or 12 s, goes back) - a dark screen then fixes itself.
         uint8_t was = cfgAspect;
         cfgAspect = (cfgAspect + (k.vk == VK_LEFT ? 2 : 1)) % 3;
         if (!aspectPending) aspectPrev = was;
         setAspectMode(cfgAspect);
-        aspectPending = true; aspectDeadline = millis() + 12000;
-        snprintf(mmsg, sizeof mmsg, "%s - keep it? Press Y within 12 s", ASPECT_NAME[cfgAspect]);
+        if (cfgAspect == 0) {
+          aspectPending = false;
+          prefs.putUChar("aspect", cfgAspect);
+          snprintf(mmsg, sizeof mmsg, "Display aspect saved: %s", ASPECT_NAME[cfgAspect]);
+        } else {
+          aspectPending = true; aspectDeadline = millis() + 12000;
+          snprintf(mmsg, sizeof mmsg, "%s - press Y within 12 s to keep it", ASPECT_NAME[cfgAspect]);
+        }
       }
       else if (csel == connCount + 4 && (k.vk == VK_LEFT || k.vk == VK_RIGHT || enter)) {
         cfgFont = (cfgFont + (k.vk == VK_LEFT ? 2 : 1)) % 3;
@@ -4387,7 +4396,7 @@ static void menuTick() {
   static uint32_t lastSig = 0;
   if (aspectPending && (int32_t)(millis() - aspectDeadline) >= 0) revertAspect();
   if (aspectPending && millis() - lastMenuDraw > 1000) {   // count down in the message line
-    snprintf(mmsg, sizeof mmsg, "%s - keep it? Press Y within %lu s", ASPECT_NAME[cfgAspect],
+    snprintf(mmsg, sizeof mmsg, "%s - press Y within %lu s to keep it", ASPECT_NAME[cfgAspect],
              (unsigned long)((aspectDeadline - millis() + 999) / 1000));
     menuDirty = true;
   }
