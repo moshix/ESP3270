@@ -2,61 +2,153 @@
 
 **A real IBM 3270 terminal you can build for the price of a pizza.**
 
-ESP3270 turns a small ESP32 VGA board into a standalone TN3270
-terminal. Plug in a VGA monitor and a PS/2 keyboard, join your WiFi,
-and you are logged on to a mainframe: a Hercules MVS or z/OS system,
-MVS-TK5, a TN3270 gateway, or a 3270 BBS such as Forum3270. No PC
-and no emulator software are needed.
+![Version](https://img.shields.io/badge/version-3.2.0-blue)
+![Sessions](https://img.shields.io/badge/live_sessions-4-brightgreen)
+![TLS](https://img.shields.io/badge/TLS-yes-yellow)
+![SSH](https://img.shields.io/badge/SSH-client_%26_admin-ff69b4)
+![Colors](https://img.shields.io/badge/3270_colors-8-red)
+
+<p align="center">
+  <img src="docs/img/terminal.png" width="640" alt="A 3270 screen in color on ESP3270">
+</p>
+
+Plug in a VGA monitor and a PS/2 keyboard, join your WiFi, and you are
+logged on to a mainframe: Hercules MVS or z/OS, MVS-TK5, a TN3270
+gateway, or a 3270 BBS such as Forum3270. No PC and no emulator
+software are needed.
 
 It looks and feels like the real thing: IBM 3483 and 3472 terminal
-fonts, the 3270 colours, PF and PA keys, and a setup screen modelled
-on the IBM 3483.
+fonts, the 3270 colors, PF and PA keys, and a setup screen modelled on
+the IBM 3483.
 
 > ESP3270 was originally developed by
 > [Centar2007](https://github.com/centar2007/ESP3270).
-> This version adds the extensions by Moshix: TLS, SSH, the IBM
-> fonts, the setup screens, AID key mapping and much more.
+> This version adds the extensions by Moshix.
 
-Current version: **3.1.3 (Build 73)**
+Current version: **3.2.0 (Build 75)**
 
 ---
 
 ## Contents
 
-1. [What it can do](#what-it-can-do)
-2. [What you need](#what-you-need)
-3. [Installing the firmware](#installing-the-firmware)
-4. [First start](#first-start)
-5. [Connecting to a host](#connecting-to-a-host)
-6. [Setup and Utility](#setup-and-utility)
-7. [Keyboard](#keyboard)
-8. [Extra tools (Alt+F keys)](#extra-tools-altf-keys)
-9. [Security](#security)
-10. [Troubleshooting](#troubleshooting)
-11. [Limits](#limits)
-12. [Credits](#credits)
+- [Four hosts at once](#four-hosts-at-once)
+- [Tools at your fingertips](#tools-at-your-fingertips)
+- [Make it yours](#make-it-yours)
+- [Secure when you need it](#secure-when-you-need-it)
+- [What you need](#what-you-need)
+- [Installing the firmware](#installing-the-firmware)
+- [First start](#first-start)
+- [Connecting to a host](#connecting-to-a-host)
+- [Keyboard](#keyboard)
+- [Troubleshooting](#troubleshooting)
+- [Limits](#limits)
+- [Credits](#credits)
 
 ---
 
-## What it can do
+## Four hosts at once
 
-- **TN3270 terminal** that identifies as an IBM 3278 model 2, 3 or 4
-  (24, 32 or 43 rows by 80 columns).
-- **Eight 3270 colours**, reverse video, underlining and hidden
-  (non-display) fields, plus a status line at the bottom.
-- **IBM 3483 and IBM 3472 fonts**, as well as the standard FabGL font.
-- **Up to 16 saved hosts**, chosen from a list at start-up.
-- **TLS** for each saved host, with the server's certificate
-  remembered on first use.
-- **VT100 screen** for SSH (Alt+F6) or telnet (Alt+F8) sessions to
-  Unix hosts, alongside your 3270 session.
-- **SSH admin server**, so you can manage the board remotely.
-- **AID key mapping**: decide which 3270 key each PC key sends.
-- **Handy tools**: ping, an RPN calculator, session info and a small
-  game, each in a pop-up window over your session.
-- **Sound**: bell and key click, with adjustable volume, pitch and
-  length.
-- **Admin password** to lock the settings.
+Stay logged on to up to **four hosts** and jump between them with one
+key. The sessions you are not looking at stay connected and keep
+receiving.
+
+<p align="center">
+  <img src="docs/img/sessions.png" width="640" alt="The Sessions window, opened with Alt+F5">
+</p>
+
+| Key | Action |
+|-----|--------|
+| **Ctrl+1** to **Ctrl+4** | Go straight to that session |
+| **Alt+F5** | Open the Sessions window: see all sessions, switch or disconnect |
+
+- **Open another session:** press the number of an empty one, for
+  example Ctrl+2. The host list appears; pick a host. Esc takes you
+  back to where you were.
+- **Never miss a message:** when a host rings the bell in another
+  session, the status line shows which one, for example `S2 bell`.
+- **Dropped connections wait for you:** a session that loses its host
+  is marked *Dropped*. Switch to it and press Enter to connect again.
+- **Connecting doesn't interrupt you:** you can keep working in one
+  session while another one connects.
+- **Mix and match:** each session can have its own screen size, with
+  or without TLS.
+
+---
+
+## Tools at your fingertips
+
+Press **Alt** and a function key. Each tool opens over your session,
+and your sessions keep running behind it.
+
+| | |
+|:---:|:---:|
+| <img src="docs/img/keypad.png" width="400" alt="AID keypad"><br>**Alt+F2: AID keypad**<br>Send any 3270 key, even ones your keyboard lacks | <img src="docs/img/ping.png" width="400" alt="Ping window"><br>**Alt+F9: Ping**<br>Is the host up? Find out without leaving your session |
+| <img src="docs/img/calculator.png" width="400" alt="RPN calculator"><br>**Alt+F10: RPN calculator**<br>HP style, with a four-level stack | <img src="docs/img/info.png" width="400" alt="Session information"><br>**Alt+F11: Session info**<br>Address, TLS, and bytes sent and received |
+| <img src="docs/img/game.png" width="400" alt="Drone Picket game"><br>**Alt+F1: Drone Picket**<br>A small shooter for when the batch job takes longer | <img src="docs/img/cursor.png" width="400" alt="Cursor settings"><br>**Alt+F3: Cursor**<br>Block or underscore, blinking, dots in input fields |
+
+| Key | Opens |
+|-----|-------|
+| Alt+F1 | Drone Picket (Left/Right move, Space fires, P pauses, Esc quits) |
+| Alt+F2 | AID keypad |
+| Alt+F3 | Cursor and input-field dots |
+| **Alt+F5** | **Sessions window** |
+| Alt+F6 | **SSH** to a Unix host, on a full VT100 screen |
+| Alt+F8 | **Telnet** to a Unix host, on a full VT100 screen |
+| Alt+F9 | Ping |
+| Alt+F10 | RPN calculator |
+| Alt+F11 | Session info |
+| **Alt+F12** | **Setup and Utility** |
+
+> [!TIP]
+> An SSH or telnet session runs beside your 3270 sessions. Press its
+> key once to return to the 3270 screen, or twice quickly to close it.
+> Ctrl+1 to Ctrl+4 and Alt+F5 work from there too.
+
+---
+
+## Make it yours
+
+Press **Alt+F12** for Setup and Utility. As on an IBM 3483, move the
+cursor to an item and press **Enter**; **F3** takes you back. Each
+change is saved at once.
+
+| | |
+|:---:|:---:|
+| <img src="docs/img/setup.png" width="400" alt="Setup and Utility"><br>**Setup and Utility** | <img src="docs/img/custom-display.png" width="400" alt="Display settings"><br>**Display settings** |
+| <img src="docs/img/aidmap.png" width="400" alt="AID key mapping"><br>**AID key mapping** | <img src="docs/img/keymap.png" width="400" alt="Keyboard map"><br>**Keyboard map** |
+
+- **Screen size:** 24, 32 (default) or 43 rows by 80 columns. A new
+  size applies from the next connection.
+- **Fonts:** IBM 3483 (default), IBM 3472 or FabGL.
+- **Cursor:** block or underscore, blinking or steady.
+- **Sound:** a bell (or a flash of the screen) and a key click, with
+  adjustable volume, pitch and length. You hear each choice as you
+  make it.
+- **Keys:** decide what each key does. A mappable key can send a PF,
+  PA, ENTER or CLEAR key, switch **insert mode**, or **erase to the
+  end of the field**. The keyboard map shows your layout in color.
+
+In *AID key mapping*, **Space** picks the next function and
+**Backspace** the previous one. **D** restores one key and **R** resets
+them all. A key you changed is shown in yellow.
+
+---
+
+## Secure when you need it
+
+- **TLS** for each saved host. On the first connection the board
+  remembers the server's certificate. If it changes later, the board
+  refuses to connect until you edit the host and tick *New cert*.
+- **Admin password** to lock the settings. Once set, any change asks
+  for it once after each start. Set it under *Set password*; leave both
+  fields empty to remove it.
+- **SSH admin:** with an admin password set, manage the board with
+  `ssh admin@<board IP address>` and type `help` for the commands.
+
+> [!IMPORTANT]
+> The WiFi password is stored on the board without encryption. Plain
+> TN3270 and telnet connections aren't encrypted either, so use them
+> only on networks you trust.
 
 ---
 
@@ -74,6 +166,13 @@ Current version: **3.1.3 (Build 73)**
 ---
 
 ## Installing the firmware
+
+> [!IMPORTANT]
+> **Enable PSRAM** when you build. Without it, the board has too little
+> memory left after WiFi starts, and host connections fail.
+
+<details>
+<summary><b>Build and upload steps</b></summary>
 
 ### With the Arduino IDE
 
@@ -109,6 +208,8 @@ arduino-cli upload \
 > board starts, the serial log (115200 baud) should show
 > `PSRAM: <some number> bytes`, and the number must not be 0.
 
+</details>
+
 ---
 
 ## First start
@@ -126,8 +227,12 @@ arduino-cli upload \
 
 ## Connecting to a host
 
-The host list appears at every start. The host you used last is
-already selected.
+<p align="center">
+  <img src="docs/img/hostlist.png" width="640" alt="The host list">
+</p>
+
+The board saves up to **16 hosts**. The list appears at every start,
+with the host you used last already selected.
 
 | Key | Action |
 |-----|--------|
@@ -136,59 +241,11 @@ already selected.
 | A | Add a host |
 | E | Edit the selected host |
 | D or Delete | Delete the selected host (confirm with Y) |
+| F3 or Esc | Back to your session, if one is open |
 
 Each host has a name, a host name or IP address, a port and a
-*Use TLS* box. **Forum3270** (`www.moshix.tech`, port 2300) is
-already in the list, and you can edit it.
-
-When a session ends or a connection fails, you return to the host
-list. You can also get there during a session through Setup and
-Utility.
-
----
-
-## Setup and Utility
-
-Press **Alt+F12** (or **Ctrl+Alt+W**) at any time, even during a
-session. Like on an IBM 3483, you move the cursor to an item and
-press **Enter**. **F3** takes you back.
-
-| Item | What it does |
-|------|--------------|
-| Setup display | Screen size, font, cursor, dots in input fields |
-| Setup sound | Bell and key click |
-| Setup WiFi | Change or forget the WiFi network |
-| Set password | Set or remove the admin password |
-| AID key mapping | Choose which 3270 key each PC key sends |
-| Keyboard map | Show the keyboard layout |
-| Help | List all keys |
-| Connect to a host | Back to the host list |
-| Resume / Disconnect session | Only while a session is open |
-
-### Customization (display and sound)
-
-*Setup display* and *Setup sound* are the two pages of
-Customization (F8 goes to the next page, F7 to the previous one).
-Each setting shows its choices in a row, and the current choice is
-yellow. The arrow keys move the cursor, and **Space** selects the
-choice under it. Each change is saved at once.
-
-**Display**
-
-- **Screen size:** 24, 32 (default) or 43 rows by 80 columns. A new
-  size applies from the next connection.
-- **Font:** IBM 3483 (default), IBM 3472 or FabGL.
-- **Cursor:** block or underscore, blinking or steady.
-- **Dots** in the empty places of input fields: on or off.
-
-**Sound**
-
-- **Alarm:** a beep, or a flash of the screen.
-- **Bell volume:** 0, 25, 50, 75 or 100 %.
-- **Key click:** on or off, with its own volume, pitch
-  (250 to 2000 Hz) and length (2 to 20 ms).
-
-Selecting a sound setting plays it, so you hear what you chose.
+*Use TLS* box. **Forum3270** (`www.moshix.tech`, port 2300) is already
+in the list, and you can edit it.
 
 ---
 
@@ -206,12 +263,12 @@ Selecting a sound setting plays it, so you hear what you chose.
 | Shift + F1 – F12 | PF13 – PF24 |
 | Page Up / Page Down | PF7 / PF8 (with Shift: PF19 / PF20) |
 | Alt+1 / Alt+2 / Alt+3 | PA1 / PA2 / PA3 |
+| Insert or Ctrl+I | Insert mode on or off |
+| End or Ctrl+K | Erase to the end of the field |
 
-You can change all of these under **AID key mapping** in Setup and
-Utility. All keys are on one screen in two columns. **Space** picks
-the next function and **Backspace** the previous one, **D** restores
-a key's default and **R** resets all keys. A changed key is shown in
-yellow.
+You can change all of these except Enter and Left Ctrl under
+[AID key mapping](#make-it-yours). The Ctrl keys act when you let go of
+them, so Ctrl+1 to Ctrl+4 never send ENTER by accident.
 
 ### Editing keys
 
@@ -219,50 +276,9 @@ yellow.
 |--------|--------|
 | Tab / Shift+Tab | Next / previous input field |
 | Home | First input field |
-| End | Erase to the end of the field |
-| Insert | Insert mode on or off |
 | Backspace | Delete the character to the left |
 | Delete | Delete the character at the cursor |
 | Arrow keys | Move the cursor |
-
----
-
-## Extra tools (Alt+F keys)
-
-These open over your 3270 session, and the session keeps running.
-
-| Key | Tool |
-|-----|------|
-| Alt+F1 | **Drone Picket**, a small shooting game (Left/Right move, Space fires, P pauses, Esc quits) |
-| Alt+F2 | **AID keypad:** pick any 3270 key with the arrows and send it with Enter |
-| Alt+F3 | **Cursor:** shape, blinking and input-field dots |
-| Alt+F6 | **SSH** VT100 screen |
-| Alt+F8 | **Telnet** VT100 screen |
-| Alt+F9 | **Ping** |
-| Alt+F10 | **RPN calculator** |
-| Alt+F11 | **Session info** |
-| Alt+F12 | **Setup and Utility** |
-
-On the SSH or telnet screen, press the same key once to go back to
-the 3270 screen, or twice quickly to close the session.
-
----
-
-## Security
-
-- **TLS:** tick *Use TLS* on a saved host. On the first connection
-  the board remembers the server's certificate. If the certificate
-  changes later, the board refuses to connect until you edit the
-  host and tick *New cert*.
-- **Admin password:** set one under *Set password* (type it twice;
-  leave both empty to remove it). From then on, any change to the
-  settings asks for the password once after each start.
-- **SSH admin server:** with an admin password set, you can log on
-  with `ssh admin@<board IP address>` and type `help` for the
-  commands.
-- The WiFi password is stored on the board without encryption.
-  Plain TN3270 connections are not encrypted either, so use them
-  only on networks you trust.
 
 ---
 
@@ -276,14 +292,20 @@ the 3270 screen, or twice quickly to close the session.
 | The host won't connect | Check the address, the port and the TLS box. Watch the serial log at 115200 baud. |
 | The screen always shows 24 rows | Some Hercules consoles force 24 rows; choose 24 rows under Setup display. |
 | The keyboard is locked (X in the status line) | Press Left Ctrl (RESET). |
+| A session is marked *Dropped* | The host or the network ended it. Switch to it and press Enter to connect again. |
+| "Not enough memory" | Disconnect a session with Alt+F5, then try again. |
 | TLS refused after a server update | Edit the host and tick *New cert*. |
 
 ---
 
 ## Limits
 
-ESP3270 does not support TN3270E, blinking text, APL and graphic
-characters, light pen, printing, partitions or graphics.
+- Up to four 3270 sessions, plus one SSH or telnet session.
+- SSH needs a lot of memory. With several 3270 sessions open, the board
+  may ask you to close one first.
+- If WiFi is lost for more than 30 seconds, all sessions are dropped.
+- Not supported: TN3270E, blinking text, APL and graphic characters,
+  light pen, printing, partitions and graphics.
 
 ---
 
@@ -299,3 +321,6 @@ characters, light pen, printing, partitions or graphics.
   [moshix/ibm3483](https://github.com/moshix/ibm3483) (bitmaps taken
   from IBM terminal ROMs; whether they may be redistributed has not
   been checked)
+
+The screenshots were drawn on a computer by ESP3270's own display code.
+The hosts, addresses and data in them are made up.

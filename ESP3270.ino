@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.1.3 (Build73)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.2.0 (Build75)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -61,15 +61,23 @@
  *   Shift+PgUp / Shift+PgDn         PF19 / PF20      Alt+1 / 2 / 3      PA1 / PA2 / PA3
  *   Tab / Shift+Tab                 next / previous input field
  *   Home                            first input field
- *   End                             Erase EOF (clear to end of field)
- *   Insert                          toggle insert mode (INS shown on the status line)
+ *   End or Ctrl+K                   Erase EOF (clear to end of field)
+ *   Insert or Ctrl+I                toggle insert mode (INS shown on the status line)
  *   Backspace / Delete              delete character left / at cursor
  *   Arrow keys                      move the cursor
+ *   Alt+F5                          session window        Ctrl+1..4    show session 1..4
+ *   Both Ctrl keys act when released, so that Ctrl+1..4 does not send ENTER or RESET first.
+ *   The PF, PA, ENTER, CLEAR, Insert and Erase EOF keys can be changed (Setup > AID key mapping).
+ *
+ * SESSIONS
+ *   - Up to 4 hosts at once (MAXSESS); only one without PSRAM. All stay connected and are answered while
+ *     another one, a menu or the SSH/telnet screen is shown. Connecting runs in a task of its own.
+ *   - A dropped session keeps its slot and is marked; go to it and press Enter to connect again.
  *
  * SCREEN AND STATUS LINE
  *   - 80 columns by 24, 32 or 43 rows, plus a status line at the bottom showing: terminal type, lock
- *     indicator (X SYSTEM), error messages, an Alt+F12=Setup reminder, INS, connection state and the
- *     cursor row/column.
+ *     indicator (X SYSTEM), error messages or a reminder of Alt+F5 and Alt+F12, INS, connection state, session
+ *     number (S1..S4) and the cursor row/column.
  *   - Video is standard 640x480 @ 60 Hz using an 8-colour VGA controller with a custom
  *     palette tinted to match the IBM 3483 (lighter blue, softer green/turquoise). Normal and bright variants
  *     share the same colour because the controller has only eight palette entries. The row height and font
@@ -113,6 +121,7 @@
 #include <WiFiClientSecure.h>   // TLS for 3270 hosts that offer it
 #include "mbedtls/platform.h"  // mbedtls memory goes to PSRAM (see setup)
 #include <Preferences.h>
+#include <atomic>
 #include <esp_wifi.h>
 #include <esp_timer.h>
 #include "esp_heap_caps.h"  // DMA-capable/internal RAM diagnostics
@@ -122,10 +131,11 @@
 #include <libssh/libssh.h>
 #include <libssh/server.h>
 #include "lwip/sockets.h"     // listening socket of the SSH admin server
+#include "lwip/netdb.h"       // host lookup in the connect task
 #include "mbedtls/sha256.h"   // admin password hash
 #include "mbedtls/platform_util.h"   // mbedtls_platform_zeroize: wipe password digests
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.1.3"
+#define ESP3270_VERSION "3.2.0"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -135,6 +145,99 @@
 enum { KF_NONE, KF_AID, KF_EDIT, KF_RESET };
 struct KeyCap { uint8_t q; const char* name; const char* fn; uint8_t kind; };
 struct GmRect { int16_t x, y, w, h; bool on; };   // game: last drawn rectangle of an object
+
+// ---- 3270 sessions ----
+// Everything that belongs to one host connection. The code below works on the
+// current session 'cs' and keeps its short names (cur, chb, rec, ...) through
+// the macros that follow, so it reads the same for one session or several.
+// Rule: cs is the session on the screen everywhere, except while
+// sessService() steps through all sessions; it always puts cs back.
+constexpr int MAXSESS = 4;             // sessions that can be open at once
+static int nSess = MAXSESS;            // slots in use: only one on a board without PSRAM
+// WAIT: the user picked a host, but WiFi or another connect has to finish first.
+// DROPPED: the connection ended or failed; host and reason are kept.
+enum { SS_EMPTY, SS_WAIT, SS_CONNECTING, SS_UP, SS_DROPPED };
+// Status-line texts, at most 10 characters. Compared by address.
+static const char ST_OFFLINE[] = "OFFLINE", ST_WIFI[] = "WIFI...", ST_WAITING[] = "WAITING",
+                  ST_CONNECTING[] = "CONNECTING", ST_ONLINE[] = "ONLINE";
+struct Session {
+  uint8_t  state;                      // SS_*
+  WiFiClient* client;                  // the connection (plain TCP or TLS), null when there is none
+  bool     cfgTls;                     // this session uses TLS
+  char     cfgHost[64];
+  uint16_t cfgPort;
+  char     curConnName[24];            // name in the host list
+  char     tlsFp[65];                  // SHA-256 of the host certificate (hex), TLS sessions
+  char     netPeerIp[16];              // host address, for the info window
+  char     endMsg[72];                 // why the last connection ended or failed
+  bool     endNew;                     // endMsg has not been shown yet
+  bool     alarmPending;               // the host rang the alarm while in the background
+
+  // Screen size: ROWS is the model (24, 32 or 43 rows), N the logical size
+  // in cells, which the host switches between 24x80 and ROWS x 80.
+  int ROWS, N;
+  // Screen planes [MAXN]. fab[]: bit7 = this cell is a field attribute,
+  // bits0-5 = attribute (0x20 prot, 0x10 numeric, 0x0C intensity, 0x01 MDT)
+  uint8_t* chb;                        // EBCDIC characters
+  uint8_t* fab;                        // field attributes
+  uint8_t* xfg;                        // extended colour (3270 code, 0 = default)
+  uint8_t* xhl;                        // extended highlight (0 = default)
+  int      cur;                        // cursor address
+  bool     kbLocked, insertMode;
+  char     oiaMsg[24];                 // operator message in the status line
+  const char* connStatus;              // connection state in the status line (ST_*)
+
+  uint32_t netConnAt, netRx;           // connect time, bytes received
+  uint32_t netTx;                      // bytes sent to the host this session
+  uint32_t netLastRxAt;                // millis() of the last byte received (0 = none yet)
+  bool     netTxFailed;                // a send was cut short: the session is broken
+  bool     netProbed;                  // the silent host was offered TERMINAL-TYPE
+
+  uint8_t  tstate, topt;               // telnet parser
+  uint8_t  sbBuf[64]; int sbLen;       // telnet subnegotiation
+  bool     locOn[3], remOn[3];         // BINARY, TTYPE, EOR
+  // One 3270 record (everything up to IAC EOR). It can arrive over several
+  // passes of loop(), so each session needs its own (see allocRecBuf).
+  uint8_t* rec; int recCap, recLen;
+  bool     recOverflow;                // bytes were dropped from the current record
+};
+static Session* sess[MAXSESS];         // allocated at startup (allocBuffers)
+static Session* cs;                    // the session being worked on
+static int      fgSess = 0;            // index of the session on the screen
+#define client        (cs->client)
+#define cfgTls        (cs->cfgTls)
+#define cfgHost       (cs->cfgHost)
+#define cfgPort       (cs->cfgPort)
+#define curConnName   (cs->curConnName)
+#define tlsFp         (cs->tlsFp)
+#define netPeerIp     (cs->netPeerIp)
+#define ROWS          (cs->ROWS)
+#define N             (cs->N)
+#define chb           (cs->chb)
+#define fab           (cs->fab)
+#define xfg           (cs->xfg)
+#define xhl           (cs->xhl)
+#define cur           (cs->cur)
+#define kbLocked      (cs->kbLocked)
+#define insertMode    (cs->insertMode)
+#define oiaMsg        (cs->oiaMsg)
+#define connStatus    (cs->connStatus)
+#define netConnAt     (cs->netConnAt)
+#define netRx         (cs->netRx)
+#define netTx         (cs->netTx)
+#define netLastRxAt   (cs->netLastRxAt)
+#define netTxFailed   (cs->netTxFailed)
+#define netProbed     (cs->netProbed)
+#define tstate        (cs->tstate)
+#define topt          (cs->topt)
+#define sbBuf         (cs->sbBuf)
+#define sbLen         (cs->sbLen)
+#define locOn         (cs->locOn)
+#define remOn         (cs->remOn)
+#define rec           (cs->rec)
+#define recCap        (cs->recCap)
+#define recLen        (cs->recLen)
+#define recOverflow   (cs->recOverflow)
 
 using namespace fabgl;
 
@@ -176,7 +279,13 @@ public:
 // ============================================================================
 
 constexpr int COLS = 80, MAXROWS = 43, MAXN = MAXROWS * COLS;
-static int ROWS = 24, N = ROWS * COLS;   // current screen: 24x80 (3278-2) or 43x80 (3278-4)
+static bool isFg() { return cs == sess[fgSess]; }   // false: cs is a session in the background
+// Makes session n the current one until the end of the block.
+struct OnSess {
+  Session* back;
+  OnSess(int n) : back(cs) { cs = sess[n]; }
+  ~OnSess() { cs = back; }
+};
 static const char* termType() { return ROWS >= 43 ? "IBM-3278-4-E" : ROWS >= 32 ? "IBM-3278-3-E" : "IBM-3278-2-E"; }
 constexpr int CELL_W = 8;
 static int CELL_H = 16;   // row height in pixels: chosen in setup() to fit the real viewport
@@ -187,6 +296,7 @@ constexpr uint8_t T_IAC = 255, T_DONT = 254, T_DO = 253, T_WONT = 252, T_WILL = 
                   T_SB = 250, T_SE = 240, T_EOR = 239;
 constexpr uint8_t O_BINARY = 0, O_TTYPE = 24, O_EOR = 25;
 
+// BEGIN KEYMAP LOGIC (plain C++, compiled by tests/keymap_test.sh)
 // AID codes
 constexpr uint8_t AID_NONE = 0x60, AID_ENTER = 0x7D, AID_CLEAR = 0x6D,
                   AID_PA1 = 0x6C, AID_PA2 = 0x6E, AID_PA3 = 0x6B;
@@ -196,22 +306,28 @@ static const uint8_t AID_PF[24] = {
 };
 
 // ---- AID key mapping ----
-// The keyboard keys that send an AID, and which AID each one sends. The user
-// can change this in the setup menu (AID key mapping); keyAid[] holds one
-// AIDC_* choice per key and is saved in flash.
-constexpr int AK_COUNT = 33;
+// The keyboard keys that can be mapped, and the function each one has: an AID
+// to send, Insert mode or Erase EOF. The user can change this in the setup
+// menu (AID key mapping); keyAid[] holds one AIDC_* choice per key and is
+// saved in flash. New keys and choices go at the end: saved maps hold numbers.
+constexpr int AK_COUNT = 37;
+// Keys in maps saved by older versions: before 3.2.0 without the last four,
+// build 74 without Ctrl+I and Ctrl+K.
+constexpr int AK_COUNT_V1 = 33, AK_COUNT_V2 = 35;
 static const char* const AK_NAME[AK_COUNT] = {
   "F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12",
   "Shift+F1","Shift+F2","Shift+F3","Shift+F4","Shift+F5","Shift+F6","Shift+F7","Shift+F8","Shift+F9","Shift+F10","Shift+F11","Shift+F12",
-  "PgUp","PgDn","Shift+PgUp","Shift+PgDn","Alt+1","Alt+2","Alt+3","Esc","Right Ctrl"};
-// Choices: 0 nothing, 1 ENTER, 2 CLEAR, 3-5 PA1-PA3, 6-29 PF1-PF24
-constexpr int AIDC_COUNT = 30;
+  "PgUp","PgDn","Shift+PgUp","Shift+PgDn","Alt+1","Alt+2","Alt+3","Esc","Right Ctrl","Insert","End","Ctrl+I","Ctrl+K"};
+// Choices: 0 nothing, 1 ENTER, 2 CLEAR, 3-5 PA1-PA3, 6-29 PF1-PF24, then two
+// that are no AIDs: 30 Insert mode, 31 Erase to end of field
+constexpr int AIDC_INS = 30, AIDC_EEOF = 31, AIDC_COUNT = 32;
 static const char* const AIDC_NAME[AIDC_COUNT] = {"-","ENTER","CLEAR","PA1","PA2","PA3",
-  "PF1","PF2","PF3","PF4","PF5","PF6","PF7","PF8","PF9","PF10","PF11","PF12","PF13","PF14","PF15","PF16","PF17","PF18","PF19","PF20","PF21","PF22","PF23","PF24"};
+  "PF1","PF2","PF3","PF4","PF5","PF6","PF7","PF8","PF9","PF10","PF11","PF12","PF13","PF14","PF15","PF16","PF17","PF18","PF19","PF20","PF21","PF22","PF23","PF24","INS","EEOF"};
 static uint8_t keyAid[AK_COUNT];
 
 // Factory mapping: F1-F12 = PF1-PF12, Shift+F1-F12 = PF13-PF24, PgUp/PgDn =
-// PF7/PF8 (Shift: PF19/PF20), Alt+1-3 = PA1-PA3, Esc = CLEAR, right Ctrl = ENTER.
+// PF7/PF8 (Shift: PF19/PF20), Alt+1-3 = PA1-PA3, Esc = CLEAR, right Ctrl = ENTER,
+// Insert and Ctrl+I = insert mode, End and Ctrl+K = Erase EOF.
 static uint8_t aidDefault(int slot) {
   if (slot < 24) return 6 + slot;
   switch (slot) {
@@ -219,6 +335,8 @@ static uint8_t aidDefault(int slot) {
     case 26: return 6 + 18; case 27: return 6 + 19;
     case 28: return 3; case 29: return 4; case 30: return 5;
     case 31: return 2;
+    case 33: case 35: return AIDC_INS;
+    case 34: case 36: return AIDC_EEOF;
     default: return 1;
   }
 }
@@ -228,8 +346,20 @@ static uint8_t aidCode(uint8_t c) {   // choice -> 3270 AID byte
     case 1: return AID_ENTER; case 2: return AID_CLEAR;
     case 3: return AID_PA1; case 4: return AID_PA2; case 5: return AID_PA3;
   }
-  return (c >= 6 && c < AIDC_COUNT) ? AID_PF[c - 6] : AID_NONE;
+  return (c >= 6 && c < AIDC_INS) ? AID_PF[c - 6] : AID_NONE;
 }
+
+// How many keys a saved map of 'bytes' bytes holds; 0: not a map we know.
+static int keymapKeys(size_t bytes) {
+  return bytes == AK_COUNT || bytes == AK_COUNT_V1 || bytes == AK_COUNT_V2 ? (int)bytes : 0;
+}
+
+// Complete a map of which the first 'have' keys were loaded: the other keys,
+// and those with an impossible value, get their factory function.
+static void keymapFill(uint8_t* map, int have) {
+  for (int i = 0; i < AK_COUNT; i++) if (i >= have || map[i] >= AIDC_COUNT) map[i] = aidDefault(i);
+}
+// END KEYMAP LOGIC
 
 // 12-bit buffer address code table
 static const uint8_t ADDR12[64] = {
@@ -351,37 +481,25 @@ PS2Controller   ps2;
 SoundGenerator  soundGenerator;          // audio jack (DAC, GPIO 25)
 KeyClickWaveformGenerator sineWave;   // sample-timed bell channel
 KeyClickWaveformGenerator keyClickWave; // sample-shaped key-click channel
-// 3270 connection: plain TCP, or TLS for hosts marked so. 'client' points at
-// the one in use; WiFiClientSecure derives from WiFiClient and overrides
-// connect / read / write / available / connected / stop.
-static WiFiClient       plainClient;
-static WiFiClientSecure tlsClient;
-static WiFiClient*      client = &plainClient;
-static bool cfgTls = false;            // the current / next session uses TLS
-static char tlsFp[65] = "";            // SHA-256 of the host certificate (hex), TLS sessions
-static char netPeerIp[16] = "-";       // host address, for the info window
 static uint32_t fnv1a(const char* s);
 
-// Screen buffer. fab[]: bit7 = this cell is a field attribute,
-// bits0-5 = attribute (0x20 prot, 0x10 numeric, 0x0C intensity, 0x01 MDT)
-// The screen planes, the send buffer and the VT100 screen are allocated at
+// The sessions with their screen planes, the send buffer and the VT100 screen are allocated at
 // startup (allocBuffers), in PSRAM when the board has it: internal RAM is
 // needed for WiFi and for the stacks of the SSH tasks.
-static uint8_t* chb;        // EBCDIC characters      [MAXN]
-static uint8_t* fab;        // field attributes       [MAXN]
-static uint8_t* xfg;        // extended colour (3270 code, 0 = default)
-static uint8_t* xhl;        // extended highlight (0 = default)
 static uint32_t rowHash[MAXROWS + 1];   // hash of what each row currently shows on the monitor
 static bool     rowValid[MAXROWS + 1];
 static bool    dirty[MAXROWS + 1];   // [ROWS] = status line
 
-static int  cur = 0;
-static bool kbLocked = true, insertMode = false, cursorOn = true;
-static char oiaMsg[24] = "";
-static const char* connStatus = "OFFLINE";
+static bool cursorOn = true;
 
 // Runtime configuration (loaded from flash, editable in the setup menu)
 Preferences prefs;
+
+// Internal RAM that can really be used. MALLOC_CAP_INTERNAL alone (and
+// ESP.getFreeHeap) also counts some 24 KB that only take whole 32-bit words,
+// which malloc, task stacks and WiFi can't use.
+constexpr uint32_t MEM_INT8 = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+static size_t free8() { return heap_caps_get_free_size(MEM_INT8); }
 
 // ---- DEBUG-CONNECT: temporary connection log (remove when solved) ----
 // Every DBGLOG line goes to Serial and into a 2 KB log kept in flash (NVS
@@ -391,12 +509,13 @@ Preferences prefs;
 // Set DBG_CONNECT to 0 to compile all of it out.
 #define DBG_CONNECT 1
 #if DBG_CONNECT
-static char dbgBuf[2048];
+constexpr int DBG_SIZE = 2048;
+static char* dbgBuf;                   // [DBG_SIZE], see allocBuffers
 static int  dbgLen = 0;
 static void dbgSave() { Preferences p; p.begin("dbg", false); p.putBytes("log", dbgBuf, dbgLen); p.end(); }
 static void dbgLoad() {
   Preferences p; p.begin("dbg", true);
-  size_t n = p.isKey("log") ? p.getBytes("log", dbgBuf, sizeof dbgBuf - 1) : 0;
+  size_t n = p.isKey("log") ? p.getBytes("log", dbgBuf, DBG_SIZE - 1) : 0;
   p.end();
   dbgLen = (int)n; dbgBuf[dbgLen] = 0;
 }
@@ -409,7 +528,7 @@ static void dbgLog(const char* fmt, ...) {
   strlcat(line, "\n", sizeof line);
   Serial.print("DBG "); Serial.print(line);
   int n = strlen(line);
-  int room = (int)sizeof dbgBuf - 1;
+  int room = DBG_SIZE - 1;
   if (dbgLen + n > room) {               // full: drop whole lines from the start
     int cut = dbgLen + n - room;
     while (cut < dbgLen && dbgBuf[cut - 1] != '\n') cut++;
@@ -421,19 +540,14 @@ static void dbgLog(const char* fmt, ...) {
   dbgSave();
 }
 #define DBGLOG(...) dbgLog(__VA_ARGS__)
-#define DBGHEAP() (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define DBGHEAP() (unsigned)free8(), (unsigned)heap_caps_get_largest_free_block(MEM_INT8)
 #else
 #define DBGLOG(...) do {} while (0)
 #endif
-static char     cfgSsid[33] = "", cfgPass[65] = "", cfgHost[64] = "";
-static uint16_t cfgPort = 3270;
+static char     cfgSsid[33] = "", cfgPass[65] = "";
 static uint32_t netLastTry = 0;
-static uint32_t netConnAt = 0, netRx = 0;
-static uint32_t netTx = 0;          // bytes sent to the host this session
-static uint32_t netLastRxAt = 0;    // millis() of the last byte received (0 = none yet)
-static bool     netTxFailed = false; // a send was cut short: the session is broken
 // Pop-up windows over the 3270 screen: Alt+F11 session info, Alt+F10 calculator.
-enum { OV_NONE, OV_INFO, OV_CALC, OV_PING, OV_AIDS, OV_CURSOR, OV_GAME };
+enum { OV_NONE, OV_INFO, OV_CALC, OV_PING, OV_AIDS, OV_CURSOR, OV_GAME, OV_SESS };
 // Alt+F8: full-screen VT100 telnet session beside the 3270 session.
 static bool vtMode = false;          // the VT100 screen is shown
 enum { VP_TELNET, VP_SSH };           // VT100 screen session kinds (Alt+F8 / Alt+F6)
@@ -442,11 +556,12 @@ static void leaveVt();
 static void vtService();
 static void vtKey(const VirtualKeyItem& k);
 static void handleKey(const VirtualKeyItem& k);
+static void dispatchKey(const VirtualKeyItem& k);
+static bool hotAct(int h);
 static uint8_t overlay = OV_NONE;
 static void openOverlay(uint8_t which);
 static void closeOverlay();
 static void overlayKey(const VirtualKeyItem& k);
-static bool     netProbed = false;
 static bool     menuMode = false, menuDirty = false;
 static void openMenu();
 static void openSetup();
@@ -457,17 +572,12 @@ static uint8_t E2A[256], A2E[256];
 
 // Telnet state
 enum { S_DATA, S_IAC, S_OPT, S_SB, S_SB_IAC };
-static uint8_t tstate = S_DATA, topt = 0;
-static uint8_t sbBuf[64]; static int sbLen = 0;
-// Receive buffer for one 3270 record (everything up to IAC EOR). A Model 4
+// Receive buffer (rec) for one 3270 record (everything up to IAC EOR). A Model 4
 // (43x80 = 3440 cells) full-screen write with SBA/SF/SFE/SA orders around many
 // fields easily passes 6 KB (an SDSF auto-refresh paint does), so the buffer is
 // sized for the worst realistic case: 32 KB in PSRAM when the board has it,
 // otherwise 16 KB (or 8 KB) of internal RAM. It is allocated on the first
 // connection, after VGA and WiFi have taken their internal/DMA memory.
-static uint8_t* rec = nullptr; static int recCap = 0, recLen = 0;
-static bool recOverflow = false;           // bytes were dropped from the current record
-static bool locOn[3], remOn[3];            // BINARY, TTYPE, EOR
 constexpr int OUTB_SIZE = 7000;
 static uint8_t* outb; static int outLen = 0;   // [OUTB_SIZE], see allocBuffers
 static uint8_t curFg = 0, curHl = 0;       // current SA state while parsing a write
@@ -511,10 +621,18 @@ static void initXlat() {
 // ---------------------------------------------------------------------------
 // Buffer helpers
 // ---------------------------------------------------------------------------
-static void markAll() { for (int i = 0; i <= ROWS; i++) dirty[i] = true; }
+// Only the session on the screen may ask for a repaint: dirty[] describes the
+// monitor. A background session is painted when the user switches to it.
+static void markAll() { if (isFg()) for (int i = 0; i <= ROWS; i++) dirty[i] = true; }
 static void invalidateRows() { memset(rowValid, 0, sizeof rowValid); }   // force a full repaint
-static void touch(int a) { dirty[(a % N) / COLS] = true; }
-static void markOIA() { dirty[ROWS] = true; }
+static void touch(int a) { if (isFg()) dirty[(a % N) / COLS] = true; }
+static void markOIA() { if (isFg()) dirty[ROWS] = true; }
+// The status line of the session on the screen, whichever session cs is.
+static void markFgOIA() { OnSess on(fgSess); markOIA(); }
+// Set or clear the note that session cs rang its alarm in the background.
+static void setAlarmPending(bool on) {
+  if (cs->alarmPending != on) { cs->alarmPending = on; markFgOIA(); }
+}
 
 static void clearBuffer() {
   memset(chb, 0, MAXN); memset(fab, 0, MAXN);
@@ -2647,8 +2765,11 @@ static void layoutFonts() {
   }
 }
 
+static int shownRows = 0;      // ROWS of the 3270 screen layout on the monitor
+
 // menu = true: font for the setup menus; false: font for the 3270 screen
 static void applyFont(bool menu) {
+  if (!menu) shownRows = ROWS;
   mcacheValid = false;                  // rows move: the menu redraws everything
   CELL_H = menu ? menuPitch : termPitch;
   curFontH = menu ? menuFontH : termFontH;
@@ -2748,6 +2869,7 @@ static void startChime() {
 }
 
 static void ringAlarm() {
+  if (!isFg()) { setAlarmPending(true); return; }   // no sound or flash for a session in the background
   if (cfgAlarm == 0) startChime();
   else { flashOn = true; flashUntil = millis() + 120; markAll(); }
 }
@@ -2865,12 +2987,45 @@ static void putText(int row, int col, const char* s) {
 // ---------------------------------------------------------------------------
 // Telnet output
 // ---------------------------------------------------------------------------
+// True while the connection is open. WiFiClient::connected() decides from errno
+// even when its recv() worked, so a value left behind by another session's
+// socket could make this one look closed: clear it first.
+static bool netAlive() {
+  if (!client) return false;
+  errno = 0;
+  return client->connected();
+}
+
+// Send for a session in the background. A plain write() may wait 10 s for a
+// host that has stopped reading, and everything else would freeze with it. So
+// the whole record gets 1.5 s: enough for a lost WiFi packet to be sent again
+// and for a record larger than the send buffer. Each piece is written only
+// when it surely fits: lwIP reports a socket writable when at least 2880
+// bytes are free.
+static size_t bgWrite(const uint8_t* d, size_t n) {
+  const uint32_t limit = 1500, t0 = millis();
+  size_t sent = 0;
+  while (sent < n) {
+    int fd = client->fd();
+    uint32_t used = millis() - t0;
+    if (fd < 0 || used >= limit) break;
+    fd_set w; FD_ZERO(&w); FD_SET(fd, &w);
+    struct timeval tv; tv.tv_sec = (limit - used) / 1000; tv.tv_usec = (limit - used) % 1000 * 1000;
+    if (select(fd + 1, nullptr, &w, nullptr, &tv) <= 0) break;
+    size_t part = n - sent > 1024 ? 1024 : n - sent;
+    size_t done = client->write(d + sent, part);
+    sent += done;
+    if (done != part) break;
+  }
+  return sent;
+}
+
 // Send to the host. WiFiClient::write can return early on a congested link;
 // a partial 3270 record (missing its IAC EOR) would leave the host waiting and
 // corrupt everything after it, so a short write ends the session instead.
 static bool netSend(const uint8_t* d, size_t n) {
-  if (!client->connected()) return false;
-  size_t sent = client->write(d, n);
+  if (!netAlive()) return false;
+  size_t sent = isFg() ? client->write(d, n) : bgWrite(d, n);
   netTx += sent;
   if (sent != n) {
     Serial.printf("net: send cut short (%u of %u bytes), closing the session\n", (unsigned)sent, (unsigned)n);
@@ -2917,6 +3072,7 @@ static void sendScreen(uint8_t aid, int mode) {
             uint8_t b = chb[(s + k) % N];
             if (b) { oData(b); count++; }
           }
+          if (!isFg()) continue;         // a line per field is too slow for background sessions
           Serial.printf("3270 TX padding: blanks=%d usedCells=%d omittedTail=%d\n", blanks, used, cells - used);
           Serial.printf("3270 TX field: FA=%d attr=%02X SBA=%d addr=%02X%02X cells=%d dataBytes=%d\n", a, fab[a] & 0x3F, s, ADDR12[(s >> 6) & 0x3F], ADDR12[s & 0x3F], cells, count);
         }
@@ -2935,7 +3091,7 @@ static void sendScreen(uint8_t aid, int mode) {
 }
 
 static bool sendAID(uint8_t aid) {
-  if (!client->connected()) { inhibit("X NOT CONNECTED"); return false; }
+  if (!netAlive()) { inhibit("X NOT CONNECTED"); return false; }
   bool shortRead = (aid == AID_CLEAR || aid == AID_PA1 || aid == AID_PA2 || aid == AID_PA3);
   if (aid == AID_CLEAR) { setLogicalSize(false); clearBuffer(); setCursor(0); markAll(); }   // Clear returns to the default size
   sendScreen(aid, shortRead ? 0 : 1);
@@ -2984,7 +3140,7 @@ static void hostWrite(const uint8_t* d, int dn, bool erase, bool alternate) {
       case 0x11:  // SBA
         if (i + 1 < dn + 0) { ba = decodeAddr(d[i], d[i + 1]); } i += 2; break;
       case 0x1D:  // SF
-        if (i < dn) { Serial.printf("3270 RX SF: address=%d attr=%02X\n", ba, d[i]); setFA(ba, d[i], 0, 0); }
+        if (i < dn) { if (isFg()) Serial.printf("3270 RX SF: address=%d attr=%02X\n", ba, d[i]); setFA(ba, d[i], 0, 0); }
         i++; ba = (ba + 1) % N; break;
       case 0x29: { // SFE
         int cnt = (i < dn) ? d[i] : 0; i++;
@@ -3316,7 +3472,11 @@ static bool eraseEOF() {
   return true;
 }
 
-// Which AID-key slot (index into keyAid) a key press is, or -1.
+// Ctrl+I and Ctrl+K, with or without Shift or Caps Lock.
+static bool isCtrlI(const VirtualKeyItem& k) { return k.CTRL && !KALT(k) && (k.vk == VK_i || k.vk == VK_I); }
+static bool isCtrlK(const VirtualKeyItem& k) { return k.CTRL && !KALT(k) && (k.vk == VK_k || k.vk == VK_K); }
+
+// Which mappable key (index into keyAid) a key press is, or -1.
 static int keySlot(const VirtualKeyItem& k) {
   if (k.vk >= VK_F1 && k.vk <= VK_F12 && KALT(k)) return -1;   // Alt+F keys are never AID keys
   if (k.vk >= VK_F1 && k.vk <= VK_F12) return (int)(k.vk - VK_F1) + (k.SHIFT ? 12 : 0);
@@ -3327,10 +3487,98 @@ static int keySlot(const VirtualKeyItem& k) {
   if (KALT(k) && k.vk == VK_3) return 30;
   if (k.vk == VK_ESCAPE) return 31;
   if (k.vk == VK_RCTRL) return 32;
+  if (k.vk == VK_INSERT) return 33;
+  if (k.vk == VK_END) return 34;
+  if (isCtrlI(k)) return 35;
+  if (isCtrlK(k)) return 36;
   return -1;
 }
 
+// BEGIN SESSION KEY LOGIC (plain C++, compiled by tests/session_keys_test.sh)
+// ---- session hotkeys: Alt+F5 and Ctrl+digit ----
+// What a key press means for switching sessions: HK_NONE nothing, HK_WINDOW
+// the session window, 1..maxSess that session. Ctrl with a digit up to 8 that
+// has no session is HK_UNUSED: it does nothing, but it is no lone Ctrl either.
+// Alt with a digit stays a PA key, also with Ctrl. digit: 0 = no digit key.
+enum { HK_NONE = 0, HK_WINDOW = -1, HK_UNUSED = -2 };
+static int hotKey(bool ctrl, bool alt, bool f5, int digit, int maxSess) {
+  if (alt) return f5 ? HK_WINDOW : HK_NONE;
+  if (!ctrl || digit < 1 || digit > 8) return HK_NONE;
+  return digit <= maxSess ? digit : HK_UNUSED;
+}
+
+// A Ctrl key pressed alone has a function of its own (left: RESET, right:
+// ENTER unless mapped otherwise). With Ctrl+2 the Ctrl arrives first, so its
+// function has to wait until it is clear that no hotkey follows:
+//   - released again with no other key in between: do it now;
+//   - another key follows that is no hotkey: do it now, then that key. This is
+//     the order in which they were typed, so a fast typist loses nothing;
+//   - a hotkey follows: forget it.
+// which: 0 left Ctrl, 1 right Ctrl, -1 another key. ctrl: the keyboard says a
+// Ctrl is down (if not, the release was missed). Returns KA_* flags: the
+// waiting Ctrl functions to do first, and whether to handle the key itself.
+enum { KA_SELF = 1, KA_LEFT = 2, KA_RIGHT = 4 };
+struct CtrlWait {
+  bool down[2], wait[2];
+  int step(int which, bool pressed, bool ctrl, bool hot) {
+    if (which >= 0 && !pressed) {        // released
+      int act = wait[which] ? (which ? KA_RIGHT : KA_LEFT) : 0;
+      down[which] = wait[which] = false;
+      return act;
+    }
+    if (which >= 0 && down[which]) return 0;   // the keyboard repeats a key that is held
+    if (!pressed) return 0;              // other keys act when pressed
+    int act = hot ? 0 : (wait[0] ? KA_LEFT : 0) | (wait[1] ? KA_RIGHT : 0);
+    wait[0] = wait[1] = false;
+    if (which >= 0) { down[which] = wait[which] = true; return act; }
+    if (!ctrl) down[0] = down[1] = false;
+    return act | KA_SELF;
+  }
+};
+
+// One line of the session window, always SW_TEXT characters, every field cut
+// to its width. A long host name gives way to the port. name "": a free slot.
+// out: SW_TEXT + 1 bytes.
+constexpr int SW_TEXT = 74;
+static const char SW_HEAD[] = "   #  Name                  Host                      TLS  State          ";
+static void sessRow(char* out, int num, bool here, const char* name, const char* host,
+                    unsigned port, bool tls, const char* state, bool bell) {
+  char addr[32] = "";
+  if (name[0]) {
+    int room = 25 - snprintf(addr, sizeof addr, ":%u", port);
+    snprintf(addr, sizeof addr, "%.*s:%u", room, host, port);
+  }
+  snprintf(out, SW_TEXT + 1, " %c %d  %-20.20s  %-25.25s %-3s  %-10.10s %-4s", here ? '*' : ' ', num % 10,
+           name[0] ? name : "-", addr, tls ? "TLS" : "", state, bell ? "bell" : "");
+}
+
+// Slot for a new connection: an empty one, else one whose connection was
+// dropped; -1 when all are open.
+static int freeSlot(const bool* empty, const bool* dropped, int n) {
+  for (int i = 0; i < n; i++) if (empty[i]) return i;
+  for (int i = 0; i < n; i++) if (dropped[i]) return i;
+  return -1;
+}
+// END SESSION KEY LOGIC
+
+// Every key event passes here first: picks out the session hotkeys and holds
+// back a lone Ctrl (see CtrlWait). The rest goes on to dispatchKey.
 static void handleKey(const VirtualKeyItem& k) {
+  static CtrlWait wait;
+  static VirtualKeyItem held[2];         // the Ctrl presses that may still have to be done
+  int which = k.vk == VK_LCTRL ? 0 : k.vk == VK_RCTRL ? 1 : -1;
+  int digit = k.vk >= VK_1 && k.vk <= VK_8 ? k.vk - VK_1 + 1 : k.vk >= VK_KP_1 && k.vk <= VK_KP_8 ? k.vk - VK_KP_1 + 1 : 0;
+  int hot = k.down ? hotKey(k.CTRL, KALT(k), k.vk == VK_F5, digit, nSess) : HK_NONE;
+  if (which >= 0 && k.down && !wait.down[which]) held[which] = k;
+  // Ctrl+I and Ctrl+K are no session keys, but their Ctrl is no lone Ctrl
+  // either: without this, right Ctrl would send ENTER first.
+  int act = wait.step(which, k.down, k.CTRL, hot != HK_NONE || isCtrlI(k) || isCtrlK(k));
+  if (act & KA_LEFT) dispatchKey(held[0]);
+  if (act & KA_RIGHT) dispatchKey(held[1]);
+  if ((act & KA_SELF) && !(hot != HK_NONE && hotAct(hot))) dispatchKey(k);
+}
+
+static void dispatchKey(const VirtualKeyItem& k) {
   if (!k.down) return;
   if (menuMode) { menuKey(k); return; }
   if (vtMode) { vtKey(k); return; }      // the VT100 screen takes every key
@@ -3353,8 +3601,11 @@ static void handleKey(const VirtualKeyItem& k) {
 
   bool accepted = false;
   int slot = keySlot(k);
-  if (slot >= 0) {                       // an AID key: send what the mapping says
-    if (keyAid[slot]) accepted = sendAID(aidCode(keyAid[slot]));
+  if (slot >= 0) {                       // a mappable key: do what the mapping says
+    uint8_t c = keyAid[slot];
+    if (c == AIDC_INS) { insertMode = !insertMode; markOIA(); accepted = true; }
+    else if (c == AIDC_EEOF) accepted = eraseEOF();
+    else if (c) accepted = sendAID(aidCode(c));
   } else {
     switch (k.vk) {
       case VK_RETURN: case VK_KP_ENTER: setCursor(newLinePos()); accepted = true; break;   // New Line
@@ -3364,8 +3615,6 @@ static void handleKey(const VirtualKeyItem& k) {
       case VK_DOWN:     setCursor(cur + COLS); accepted = true; break;
       case VK_TAB:      setCursor(k.SHIFT ? prevUnprot() : nextUnprot((cur + 1) % N)); accepted = true; break;
       case VK_HOME:     setCursor(nextUnprot(0)); accepted = true; break;
-      case VK_END:      accepted = eraseEOF(); break;
-      case VK_INSERT:   insertMode = !insertMode; markOIA(); accepted = true; break;
       case VK_DELETE:   accepted = deleteChar(); break;
       case VK_BACKSPACE: {
         // Only step back if the previous cell is still inside the same field;
@@ -3534,10 +3783,18 @@ static void render() {
     auto put = [&](int col, const char* t) { for (; *t && col < COLS; t++, col++) s[col] = *t; };
     put(0, termType());                                   // terminal type, left side
     if (kbLocked) put(13, "X SYSTEM");
-    if (oiaMsg[0]) put(22, oiaMsg); else put(38, "Alt+F12=Setup");
+    if (oiaMsg[0]) put(22, oiaMsg);
+    else {                                // reminder of the two main keys, or which session rang its alarm
+      char t[40] = "Alt+F5=Sessions  Alt+F12=Setup";
+      for (int i = 0; i < nSess; i++)
+        if (sess[i]->alarmPending) { snprintf(t, sizeof t, "S%d bell  Alt+F5=Sessions", i + 1); break; }
+      put(22, t);
+    }
     if (insertMode) put(54, "INS");
     put(58, connStatus);
     char pos[12];
+    snprintf(pos, sizeof pos, "S%d", fgSess + 1);
+    put(69, pos);
     snprintf(pos, sizeof pos, "%03d/%03d", cur / COLS + 1, cur % COLS + 1);
     put(72, pos);
     canvas.setPenColor(Color::BrightWhite);
@@ -3556,33 +3813,82 @@ static void render() {
 // ---------------------------------------------------------------------------
 static void onConnected() {
   Serial.println("net: host connected");
-  DBGLOG("onConnected: peer %s", client->remoteIP().toString().c_str());   // DEBUG-CONNECT
   netConnAt = millis(); netRx = 0; netProbed = false;
   netTx = 0; netLastRxAt = 0; netTxFailed = false;
+  setAlarmPending(false);
   memset(locOn, 0, sizeof locOn); memset(remOn, 0, sizeof remOn);
   allocRecBuf();
   tstate = S_DATA; recLen = 0; recOverflow = false;
+  N = ROWS * COLS;                       // not the size the last host left behind
   clearBuffer(); cur = 0; kbLocked = true; insertMode = false;
   putText(0, 0, "TN3270 connected - waiting for host...");
-  setStatus("ONLINE"); markAll();
+  setStatus(ST_ONLINE); markAll();
 }
 
 // ---------------------------------------------------------------------------
 // Session state
 // ---------------------------------------------------------------------------
-static bool sessionWanted = false;   // the user picked a connection
-static bool sessionUp = false;       // TCP session to the host is established
-// When hostService started waiting for WiFi (0 = not waiting). File scope so a
+// When sessService started waiting for WiFi (0 = not waiting). File scope so a
 // new connection attempt can restart the 30 s window.
 static uint32_t wifiWaitStart = 0;
-static char curConnName[24] = "";
+static bool sessUp() { return cs->state == SS_UP; }
+// Session n has a connection or is getting one.
+static bool sessLive(int n) {
+  uint8_t s = sess[n]->state;
+  return s == SS_WAIT || s == SS_CONNECTING || s == SS_UP;
+}
+static int sessOpen() {                  // number of sessions with a connection
+  int n = 0;
+  for (int i = 0; i < nSess; i++) if (sess[i]->state == SS_UP) n++;
+  return n;
+}
+
+// The connect being made, one at a time (see connBegin). Looking up the host,
+// connecting and the TLS handshake block for up to 40 s, so a task of their
+// own does them and the other sessions and the keyboard carry on meanwhile.
+// From connBegin until 'done' everything here but 'cancel' belongs to that
+// task; after 'done' the task is finished and it all belongs to the main loop.
+struct ConnJob {
+  int slot;                              // session it is for
+  char host[64]; uint16_t port; bool tls;
+  WiFiClient* conn;                      // the connection, also when it failed
+  bool ok;
+  uint32_t t0;
+  std::atomic<bool> cancel;              // main loop: the session was closed meanwhile
+  std::atomic<bool> done;                // task: finished
+};
+static ConnJob connJob;
+static bool connBusy = false;            // connJob is in use
+static TaskHandle_t connTaskH = nullptr;
+constexpr uint32_t CONN_STACK = 8192;    // what the handshake had when it ran in the main loop
+constexpr uint32_t CONN_MIN_FREE = 9216; // internal RAM a new connection must find free
+
+// End the connection of cs, if it has one, and set its new state. why: the
+// reason; tell: show it to the user when the session is on the screen.
+static void sessEnd(uint8_t state, const char* why, bool tell) {
+  if (cs->state == SS_CONNECTING) connJob.cancel = true;   // connFinish throws the connection away
+  if (client) { client->stop(); delete client; client = nullptr; }
+  cs->state = state;
+  strlcpy(cs->endMsg, why, sizeof cs->endMsg);
+  cs->endNew = tell;
+  setAlarmPending(false);
+  kbLocked = true;
+  setStatus(ST_OFFLINE);
+}
+
+// WiFi is lost or about to change: end every open session.
+static void sessEndAll(const char* why, bool tell) {
+  for (int i = 0; i < nSess; i++)
+    if (sessLive(i)) { cs = sess[i]; sessEnd(SS_DROPPED, why, tell); }
+  cs = sess[fgSess];
+}
 
 // ---------------------------------------------------------------------------
 // Saved configuration: WiFi + list of host connections
 // ---------------------------------------------------------------------------
 constexpr int MAXCONN = 16;
 struct SavedConn { char name[24]; char host[64]; uint16_t port; bool tls; };
-static SavedConn saved[MAXCONN];
+static SavedConn* saved;                // [MAXCONN], see allocBuffers
 static int connCount = 0;
 static int lastConn = -1;   // index of the connection used last (-1 = none yet)
 
@@ -3618,9 +3924,10 @@ static void loadConfig() {
   cfgCurBlink = prefs.getBool("curblink", true);
   cfgFieldDots = prefs.getBool("fdots", false);
   admLoad();
-  // AID key mapping: the saved table if it is complete and valid, else the factory mapping
-  bool kmOk = prefs.isKey("keymap") && prefs.getBytes("keymap", keyAid, AK_COUNT) == AK_COUNT;
-  for (int i = 0; i < AK_COUNT; i++) if (!kmOk || keyAid[i] >= AIDC_COUNT) keyAid[i] = aidDefault(i);
+  // AID key mapping: the saved table, also one from before 3.2.0, else the factory mapping
+  int km = prefs.isKey("keymap") ? keymapKeys(prefs.getBytesLength("keymap")) : 0;
+  if (km && prefs.getBytes("keymap", keyAid, km) != (size_t)km) km = 0;
+  keymapFill(keyAid, km);
   cfgAlarm = (prefs.getUChar("alarm", 0) == 1) ? 1 : 0;
   cfgKeyClick = prefs.getBool("keyclick", true);  // older configurations default to ON
   { uint16_t hz = prefs.getUShort("kcfreq", 450); cfgKeyClickHz = (hz >= 100 && hz <= 2000) ? hz : 450; }
@@ -3843,13 +4150,14 @@ static int czStep(int item, int dir) {
   return item;
 }
 
-// AID key mapping screen: all 33 keys on one screen, in two columns.
+// AID key mapping screen: all 37 keys on one screen, in two columns.
 // Left: F1-F12 on rows 5-16, then the other keys (PgUp ... Right Ctrl) on
-// rows 19-27. Right: Shift+F1-F12 on rows 5-16. Key i is the index into
-// AK_NAME / keyAid (0-11 F-keys, 12-23 Shift+F-keys, 24-32 the others).
-constexpr int AKM_KEYS = 33;
-static int akCol(int i) { return (i >= 12 && i < 24) ? 1 : 0; }
-static int akRow(int i) { return i < 12 ? 5 + i : i < 24 ? 5 + (i - 12) : 19 + (i - 24); }
+// rows 19-27. Right: Shift+F1-F12 on rows 5-16, the editing keys on rows 19-22.
+// Key i is the index into AK_NAME / keyAid (0-11 F-keys, 12-23 Shift+F-keys,
+// 24-32 the others, 33-36 Insert, End, Ctrl+I and Ctrl+K).
+constexpr int AKM_KEYS = 37;
+static int akCol(int i) { return ((i >= 12 && i < 24) || i >= 33) ? 1 : 0; }
+static int akRow(int i) { return i < 12 ? 5 + i : i < 24 ? 5 + (i - 12) : i < 33 ? 19 + (i - 24) : 19 + (i - 33); }
 
 // Cursor move from key i. dy = -1 / +1: the key above / below in the same
 // column, wrapping from the bottom to the top. dx != 0: the other column,
@@ -3930,7 +4238,7 @@ static int      scanRaw = 0;
 // value and the highlighted cursor, as on the IBM 3483 setup screens.
 constexpr int MW = COLS - 1;           // menu rows use columns 0..78, never 79
 struct MenuRow { char t[MW]; uint8_t a[MW]; bool used, sep; };
-static MenuRow mcache[MENU_LINES];
+static MenuRow* mcache;                // [MENU_LINES], see allocBuffers
 static bool mDrawing = false;
 static bool mTouched[MENU_LINES], mRedrawn[MENU_LINES], mSepNow[MENU_LINES];
 
@@ -4040,6 +4348,8 @@ static int capSlot(const KeyCap& k) {
   if (!strcmp(k.name, "Esc")) return 31;
   if (k.kind == KF_AID && k.name[0] >= '1' && k.name[0] <= '3' && !k.name[1]) return 28 + (k.name[0] - '1');
   if (k.kind == KF_AID && !strcmp(k.name, "Ctrl")) return 32;
+  if (!strcmp(k.name, "Ins")) return 33;
+  if (!strcmp(k.name, "End")) return 34;
   return -1;
 }
 
@@ -4048,7 +4358,7 @@ static void drawKeyCap(int x, int y, int w, int h, const KeyCap& kc) {
   int slot = capSlot(kc);
   if (slot >= 0) {                       // label from the current AID mapping
     k.fn = keyAid[slot] ? AIDC_NAME[keyAid[slot]] : "";
-    k.kind = keyAid[slot] ? KF_AID : KF_NONE;
+    k.kind = !keyAid[slot] ? KF_NONE : keyAid[slot] >= AIDC_INS ? KF_EDIT : KF_AID;
   }
   canvas.setBrushColor(Color::Black);
   int fh = curFontH;
@@ -4253,7 +4563,9 @@ static void beginEdit(int idx) {
 
 // ---- WiFi connect from the menu ----
 static void startConnect() {
-  client->stop(); sessionUp = false; sessionWanted = false;
+  sessEndAll("The WiFi network was changed", false);
+  // An older message must not take the place of "Connected to ...".
+  for (int i = 0; i < nSess; i++) sess[i]->endNew = false;
   WiFi.disconnect();
   delay(100);
   WiFi.begin(pendSsid, pendPass[0] ? pendPass : nullptr);
@@ -4265,7 +4577,6 @@ static void startConnect() {
 static void pingStop();
 // The host list: shown after boot, when a session ends, and from Setup.
 static void openMenu() {
-  DBGLOG("openMenu: wanted=%d up=%d wifi=%d msg='%s'", (int)sessionWanted, (int)sessionUp, (int)WiFi.status(), mmsg);   // DEBUG-CONNECT
   if (overlay == OV_PING) pingStop();   // don't leave a ping running in the background
   overlay = OV_NONE;                    // a pop-up never survives into the menu
   vtMode = false;                       // (a telnet session keeps running in the background)
@@ -4346,7 +4657,6 @@ static void closeMenu() {
 // TLS connection to host:port, and a later connection with a different
 // certificate is refused. Editing the host and answering r to the TLS
 // question forgets the pin, so a renewed certificate can be accepted on purpose.
-static char tlsErr[72] = "";            // why the last TLS connect failed
 
 static void tlsPinKey(const char* host, unsigned port, char nk[16]) {
   char id[80]; snprintf(id, sizeof id, "%s:%u", host, port);
@@ -4358,17 +4668,12 @@ static void tlsForget(const char* host, unsigned port) {
   if (prefs.isKey(nk)) prefs.remove(nk);
 }
 
-static bool tlsConnect() {
-  tlsErr[0] = 0; tlsFp[0] = 0;
-  client = &tlsClient;
-  tlsClient.setInsecure();               // chain not checked: the certificate is pinned below
-  tlsClient.setHandshakeTimeout(15);
-  if (!tlsClient.connect(cfgHost, cfgPort, 8000)) {
-    snprintf(tlsErr, sizeof tlsErr, "TLS connection to %.24s failed", curConnName);
-    return false;
-  }
-  const mbedtls_x509_crt* crt = tlsClient.getPeerCertificate();
-  if (!crt) { tlsClient.stop(); snprintf(tlsErr, sizeof tlsErr, "%.24s sent no TLS certificate", curConnName); return false; }
+// Check the certificate of the new TLS connection c of session cs against the
+// pin. False: refused, and why says so. Uses the settings in flash, so it runs
+// in the main loop only.
+static bool tlsPinOk(WiFiClientSecure* c, char* why, size_t whyLen) {
+  const mbedtls_x509_crt* crt = c->getPeerCertificate();
+  if (!crt) { snprintf(why, whyLen, "%.24s sent no TLS certificate", curConnName); return false; }
   uint8_t h[32];
   mbedtls_sha256_ret(crt->raw.p, crt->raw.len, h, 0);
   for (int i = 0; i < 32; i++) sprintf(tlsFp + 2 * i, "%02x", h[i]);
@@ -4380,9 +4685,8 @@ static bool tlsConnect() {
     return true;
   }
   if (pin == tlsFp) return true;
-  tlsClient.stop();
   Serial.printf("tls: certificate of %s:%u changed (now %s) - refused\n", cfgHost, (unsigned)cfgPort, tlsFp);
-  snprintf(tlsErr, sizeof tlsErr, "Cert of %.16s changed - refused (edit host, tick New cert)", curConnName);
+  snprintf(why, whyLen, "Cert of %.16s changed - refused (edit host, tick New cert)", curConnName);
   return false;
 }
 
@@ -4401,28 +4705,111 @@ static void connectTo(int idx) {
   }
   DBGLOG("connectTo %d '%s' %s:%u tls=%d wifi=%d heap %u largest %u", idx, saved[idx].name, saved[idx].host,
          (unsigned)saved[idx].port, (int)saved[idx].tls, (int)WiFi.status(), DBGHEAP());   // DEBUG-CONNECT
-  client->stop(); sessionUp = false;
+  sessEnd(SS_WAIT, "", false);         // sessService connects as soon as it can
   strlcpy(cfgHost, saved[idx].host, sizeof cfgHost);
   cfgPort = saved[idx].port;
   cfgTls = saved[idx].tls;
   strlcpy(curConnName, saved[idx].name, sizeof curConnName);
   lastConn = idx;
   prefs.putChar("last", (int8_t)idx);
-  sessionWanted = true;
   netLastTry = 0;
   wifiWaitStart = 0;   // give this attempt its own full 30 s to bring WiFi up
   char msg[120];
   snprintf(msg, sizeof msg, "Connecting to %s (%s:%u)...", curConnName, cfgHost, (unsigned)cfgPort);
-  if (cfgRows != ROWS) setScreenRows(cfgRows);
-  clearBuffer(); cur = 0; kbLocked = true; insertMode = false;
+  setScreenRows(cfgRows);                // clears it too, and lays out the fonts: the last session shown may differ
+  insertMode = false;
   putText(0, 0, msg);
+  setStatus(ST_CONNECTING);
   closeMenu();
 }
 
 static void disconnectSession() {
-  client->stop();
-  sessionUp = false; sessionWanted = false;
+  sessEnd(SS_EMPTY, "", false);
   snprintf(mmsg, sizeof mmsg, "Disconnected");
+}
+
+// ---- several sessions ----
+static int sessState(int n) { return sess[n]->state; }
+static const char* sessName(int n) { OnSess on(n); return cs->state == SS_EMPTY ? "" : curConnName; }
+
+static int sessFree() {
+  bool empty[MAXSESS], dropped[MAXSESS];
+  for (int i = 0; i < nSess; i++) { empty[i] = sessState(i) == SS_EMPTY; dropped[i] = sessState(i) == SS_DROPPED; }
+  return freeSlot(empty, dropped, nSess);
+}
+
+// The session that Esc / F3 in the menu returns to: the current one, else
+// the one shown before it, else any open one; -1 when none is open.
+static int prevSess = 0;
+static int backSess() {
+  if (sessLive(fgSess)) return fgSess;
+  if (sessLive(prevSess)) return prevSess;
+  for (int i = 0; i < nSess; i++) if (sessLive(i)) return i;
+  return -1;
+}
+
+// The host list for the current slot, whose connection is closed or was never
+// made. A dropped session shows why it ended and has its host selected, so
+// that Enter connects again; if that host was deleted: the last one used.
+static void openHostList() {
+  openMenu();
+  if (cs->state != SS_DROPPED) return;
+  if (cs->endMsg[0]) strlcpy(mmsg, cs->endMsg, sizeof mmsg);
+  cs->endNew = false;
+  int at = lastConn;
+  for (int i = connCount - 1; i >= 0; i--)
+    if (!strcmp(saved[i].name, curConnName) && !strcmp(saved[i].host, cfgHost) && saved[i].port == cfgPort) at = i;
+  if (at >= 0 && at < connCount) csel = at;
+}
+
+// Show session n: its 3270 screen, or the host list when it is not open. The
+// others stay connected. Works from any screen without unsaved input.
+static void switchSession(int n) {
+  if (n < 0 || n >= nSess) return;
+  if (sessLive(fgSess)) prevSess = fgSess;
+  fgSess = n; cs = sess[n];
+  setAlarmPending(false);
+  mmsg[0] = 0;                           // a message about the former session
+  layoutFonts();                         // this session may have another number of rows
+  if (!sessLive(n)) { openHostList(); return; }
+  cursorOn = true;
+  if (menuMode) closeMenu();             // these three paint the screen afresh
+  else if (vtMode) leaveVt();
+  else if (overlay != OV_NONE) closeOverlay();
+  else if (ROWS != shownRows) {
+    applyFont(false);
+    canvas.setBrushColor(Color::Black); canvas.clear();
+  }
+  // Same layout: render() repaints only the rows that look different (rowHash).
+  markAll();
+}
+
+// Alt+F5: open the session window, or close it again. It lies over the 3270
+// screen, so the menu, the VT100 screen or another pop-up is left first.
+static void toggleSessWin() {
+  if (overlay == OV_SESS) { closeOverlay(); return; }
+  bool blank = menuMode || vtMode || overlay != OV_NONE;
+  if (menuMode) closeMenu(); else if (vtMode) leaveVt(); else if (blank) closeOverlay();
+  if (blank && sessLive(fgSess)) render();   // something to see behind the window
+  openOverlay(OV_SESS);
+}
+
+// Carry out a session hotkey. False: the key means something else here.
+static bool hotAct(int h) {
+  if (menuMode) {
+    // Dialogs and the WiFi screens hold unsaved input: the key does nothing there.
+    bool safe = isBase(mstate) || mstate == M_AIDMAP || mstate == M_KEYS || mstate == M_HELP;
+    if (!safe) return true;
+  } else if (vtMode && h == HK_UNUSED) return false;   // Ctrl+6 and the like go to the remote system
+  if (h == HK_WINDOW) toggleSessWin();
+  else if (h > 0) switchSession(h - 1);
+  return true;
+}
+
+// Disconnect session n (or cancel its connect) and free the slot.
+static void closeSession(int n) {
+  OnSess on(n);
+  sessEnd(SS_EMPTY, "", false);
 }
 
 // ---- drawing ----
@@ -4756,8 +5143,8 @@ static void mstatus() {
 // selected host on a yellow bar like the 3483's selection.
 static void drawHosts() {
   mframe("Connect to a Host", nullptr, "Move cursor to desired host and press ENTER.",
-         sessionUp ? "Enter=Connect  A=Add  E=Edit  D=Delete  F3=Return  Alt+F12=Setup"
-                   : "Enter=Connect  A=Add  E=Edit  D=Delete  Alt+F12=Setup");
+         backSess() >= 0 ? "Enter=Connect  A=Add  E=Edit  D=Delete  F3=Return  Alt+F12=Setup"
+                         : "Enter=Connect  A=Add  E=Edit  D=Delete  Alt+F12=Setup");
   if (!connCount) mline(4, "   No hosts saved yet - press A to add one.", Color::BrightWhite);
   for (int i = 0; i < connCount; i++) {
     char nm[24], hp[48];
@@ -4775,9 +5162,10 @@ static void drawHosts() {
     if (sel) r.put(28 + (int)strlen(hp) + (saved[i].tls ? 5 : 0), " ", Color::Black, bg);
     mlineA(4 + i, r);
   }
-  if (sessionUp) {
-    char b[100];
-    snprintf(b, sizeof b, "   Session: %.23s (%.32s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
+  if (backSess() >= 0) {                 // other sessions are open
+    char b[60];
+    int n = snprintf(b, sizeof b, "   Connecting into session %d.   Open:", fgSess + 1);
+    for (int i = 0; i < nSess; i++) if (sessLive(i)) n += snprintf(b + n, sizeof b - n, " %d", i + 1);
     mline(MROW_MSG - 2, b, Color::Cyan);
   }
 }
@@ -4786,11 +5174,13 @@ static void drawHosts() {
 static const char* const SU_NAME[SU_COUNT] = {
   "Setup display", "Setup sound", "Setup WiFi", "Set password", "AID key mapping",
   "Keyboard map", "Help: Alt+F keys", "Connect to a host", "Resume session", "Disconnect session" };
-static int suCount() { return sessionUp ? SU_COUNT : SU_RESUME; }
+// Resume needs an open session to go to, Disconnect one in the current slot.
+static int suCount() { return sessLive(fgSess) ? SU_COUNT : backSess() >= 0 ? SU_DISCONNECT : SU_RESUME; }
 static int suRow(int i) { return i < SU_HOSTS ? 4 + 2 * i : 20 + 2 * (i - SU_HOSTS); }   // rows 4..16, 20..24
 
 static void drawSetup() {
   mframe("Setup and Utility", nullptr, "Move cursor to desired selection and press ENTER.", "F3=Exit");
+  if (ssel >= suCount()) ssel = suCount() - 1;   // the list is shorter when a session ended meanwhile
   for (int i = 0; i < suCount(); i++) {
     MRowB r;
     bool sel = (i == ssel);
@@ -4799,7 +5189,10 @@ static void drawSetup() {
     char note[64] = "";
     if (i == SU_WIFI) snprintf(note, sizeof note, "%.32s", cfgSsid[0] ? cfgSsid : "not set up");
     if (i == SU_PASSWORD) strlcpy(note, admHash[0] ? "set - settings are protected" : "none - SSH admin server off", sizeof note);
-    if (i == SU_RESUME || i == SU_DISCONNECT) snprintf(note, sizeof note, "%.23s", curConnName);
+    if (i == SU_RESUME || i == SU_DISCONNECT) {
+      int n = i == SU_RESUME ? backSess() : fgSess;
+      snprintf(note, sizeof note, "S%d  %.23s", n + 1, sessName(n));
+    }
     if (note[0]) r.put(26, note, Color::Cyan);
     mlineA(suRow(i), r);
   }
@@ -4893,11 +5286,11 @@ static void drawCustom() {
     if (c.page != page) continue;
     MRowB r;
     czLabel(r, c);
-    int cur = c.n ? czGet(it) : -1;
+    int now = c.n ? czGet(it) : -1;
     for (int i = 0; i < c.n; i++) {
       // Current value yellow, others white; the cursor black on white.
       bool at = (it == czItem && i == czCol);
-      Color fg = at ? Color::Black : (i == cur ? Color::Yellow : Color::BrightWhite);
+      Color fg = at ? Color::Black : (i == now ? Color::Yellow : Color::BrightWhite);
       r.put(CZ_COL + i * c.cw, c.ch[i], fg, at ? Color::BrightWhite : Color::Black);
     }
     mlineA(c.row, r);
@@ -4933,39 +5326,44 @@ static void drawMenu() {
     case M_CUSTOM: drawCustom(); break;
     case M_HELP: {
       // Every line stays well inside 79 columns.
-      static const char* const help[] = {
+      char keys[60];
+      snprintf(keys, sizeof keys, "Ctrl+1-%d  Switch directly to session 1-%d", nSess, nSess);
+      const char* const help[] = {
         "Alt+F1    Drone Picket - a small shooter game (Esc quits, P pauses)",
         "Alt+F2    AID keypad: pick any 3270 AID key with the arrows, Enter sends it",
         "Alt+F3    Cursor: green block or underscore, blinking; dots in input fields",
+        "Alt+F5    Sessions: list, switch, disconnect. The others stay connected",
         "Alt+F6    SSH client (VT100). Alt+F6 again: back to 3270, twice: close",
         "Alt+F8    Telnet client (VT100). Alt+F8 again: back to 3270, twice: close",
         "Alt+F9    Ping a host or IPv4 address. Ctrl+C stops",
         "Alt+F10   RPN calculator",
         "Alt+F11   Session information: address, TLS, bytes sent and received",
         "Alt+F12   Setup and Utility (also Ctrl+Alt+W)",
+        keys,
         "",
         "Right Ctrl = ENTER     Enter = New Line     Left Ctrl = RESET",
-        "F-keys, PgUp/PgDn, Alt+1-3, Esc: AID keys - see AID key mapping (menu)",
+        "Ins, Ctrl+I = insert mode     End, Ctrl+K = erase to end of field",
+        "These, F-keys, PgUp/PgDn, Alt+1-3 and Esc: see AID key mapping (menu)",
         "The 3270, telnet and SSH sessions keep running behind every window.",
       };
       mframe("Help: Alt+F keys", nullptr, "What the Alt+F keys and special keys do.", "Any key=Exit");
       for (int i = 0; i < (int)(sizeof help / sizeof help[0]); i++)
-        mline(4 + i, help[i], i < 9 ? Color::BrightWhite : Color::Cyan);
+        mline(4 + i, help[i], i < 11 ? Color::BrightWhite : Color::Cyan);
       break;
     }
     case M_AIDMAP: {
-      mframe("AID Key Mapping", nullptr, "Move cursor to a key, then press SPACEBAR for the next AID.",
-             "F3=Exit  Bksp=Previous AID  D=Default  R=Reset all");
+      mframe("AID Key Mapping", nullptr, "Move cursor to a key, then press SPACEBAR for the next function.",
+             "F3=Exit  Bksp=Previous function  D=Default  R=Reset all");
       // Two columns, no scrolling (layout in akCol / akRow). Left column:
-      // label at 4, AID at 19; right column: label at 42, AID at 57. Each
-      // label has a green dotted leader; the AID is white, yellow when it
+      // label at 4, function at 19; right column: label at 42, function at 57.
+      // Each label has a green dotted leader; the function is white, yellow when it
       // differs from the factory mapping, black on white under the cursor.
       static_assert(AKM_KEYS == AK_COUNT, "AID map layout must cover every key");
       // One row at a time (a whole screen of MRowB would be ~4.6 KB of stack).
       for (int row = 4; row < MROW_MSG; row++) {
         MRowB r;
         if (row == 4)  { r.put(4, "Function keys", Color::Blue); r.put(42, "Shift + function keys", Color::Blue); }
-        if (row == 18) { r.put(4, "Other keys", Color::Blue); r.put(42, "Legend", Color::Blue); }
+        if (row == 18) { r.put(4, "Other keys", Color::Blue); r.put(42, "Editing keys", Color::Blue); }
         for (int i = 0; i < AK_COUNT; i++) {
           if (akRow(i) != row) continue;
           int x = akCol(i) ? 42 : 4;
@@ -4976,13 +5374,13 @@ static void drawMenu() {
           r.put(x + 15, b, sel ? Color::Black : changed ? Color::Yellow : Color::BrightWhite,
                 sel ? Color::BrightWhite : Color::Black);
         }
-        // Legend in the free space under the right column (columns 42..73)
-        if (row == 19) { r.put(42, "PF7", Color::BrightWhite); r.put(48, "factory setting", Color::Green); }
-        if (row == 20) { r.put(42, "PF7", Color::Yellow);      r.put(48, "changed by you", Color::Green); }
-        if (row == 22) r.put(42, "AIDs", Color::Blue);
-        if (row == 23) r.put(42, "-  ENTER  CLEAR  PA1-PA3", Color::BrightWhite);
-        if (row == 24) r.put(42, "PF1 ... PF24", Color::BrightWhite);
-        if (row == 25) r.put(42, "(- = the key sends nothing)", Color::Green);
+        // Legend in the free space in the right column (columns 42..73)
+        if (row == 23) r.put(42, "Legend", Color::Blue);
+        if (row == 24) { r.put(42, "PF7", Color::BrightWhite); r.put(48, "factory setting", Color::Green); }
+        if (row == 25) { r.put(42, "PF7", Color::Yellow);      r.put(48, "changed by you", Color::Green); }
+        if (row == 26) r.put(42, "-  ENTER  CLEAR  PA1-PA3", Color::BrightWhite);
+        if (row == 27) r.put(42, "PF1 ... PF24  INS  EEOF", Color::BrightWhite);
+        if (row == 28) r.put(42, "(- = the key sends nothing)", Color::Green);
         mlineA(row, r);
       }
       break;
@@ -4992,11 +5390,11 @@ static void drawMenu() {
       mframe("Keyboard Map", nullptr, nullptr, "Cyan: 3270 AID key   Green: editing   Red: reset      Any key=Exit");
       int yEnd = drawKeyboardMap(VGA_Y0 + 2 * CELL_H);
       int r = (yEnd - VGA_Y0 + CELL_H - 1) / CELL_H + 1;          // first free text row
-      // The first three lines follow the AID key mapping.
-      char l0[80], l1[80], l2[80];
+      // These lines follow the AID key mapping.
+      char l0[80], l1[80], l2[80], l3[80];
       bool shiftRange = true;            // Shift+F1..F12 still a run of 12 PF keys?
       for (int i = 1; i < 12; i++) if (keyAid[12 + i] != keyAid[12] + i) shiftRange = false;
-      if (shiftRange && keyAid[12] >= 6)
+      if (shiftRange && keyAid[12] >= 6 && keyAid[23] < AIDC_INS)
         snprintf(l0, sizeof l0, "Shift+F1..F12 = %s..%s      Shift+PgUp / Shift+PgDn = %s / %s",
                  AIDC_NAME[keyAid[12]], AIDC_NAME[keyAid[23]], AIDC_NAME[keyAid[26]], AIDC_NAME[keyAid[27]]);
       else
@@ -5005,11 +5403,13 @@ static void drawMenu() {
       snprintf(l1, sizeof l1, "Alt+1 / Alt+2 / Alt+3 = %s / %s / %s      Esc = %s",
                AIDC_NAME[keyAid[28]], AIDC_NAME[keyAid[29]], AIDC_NAME[keyAid[30]], AIDC_NAME[keyAid[31]]);
       snprintf(l2, sizeof l2, "Right Ctrl = %s   Enter, keypad Enter = New Line   left Ctrl = RESET", AIDC_NAME[keyAid[32]]);
+      snprintf(l3, sizeof l3, "Ins / Ctrl+I = %s / %s   End / Ctrl+K = %s / %s   Del, Bksp=delete",
+               AIDC_NAME[keyAid[33]], AIDC_NAME[keyAid[35]], AIDC_NAME[keyAid[34]], AIDC_NAME[keyAid[36]]);
       const char* legend[] = {
         l0, l1, l2,
         "Tab / Shift+Tab = next / previous field      Home = first input field",
-        "End = Erase EOF   Ins = insert mode   Del, Bksp = delete character",
-        "Alt: F1 game F2 AID F3 cursor F6 ssh F8 tel F9 ping F10 calc F11 info F12 menu",
+        l3,
+        "Alt+F: 1 game 2 AID 3 cursor 5 sess 6 ssh 8 tel 9 ping 10 calc 11 info 12 menu",
       };
       for (int i = 0; i < 6 && r + i < MROW_MSG; i++) mline(r + i, legend[i], Color::White);
       if (r > 2) msep(r);
@@ -5123,6 +5523,11 @@ static void beginDelete(int idx) {
   mstate = M_DELDLG;
 }
 
+// A mapped function in words, for messages.
+static const char* akFnText(uint8_t c) {
+  return !c ? "nothing" : c == AIDC_INS ? "INS (insert mode)" : c == AIDC_EEOF ? "EEOF (erase to end of field)" : AIDC_NAME[c];
+}
+
 static void delDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
   if (mstate == M_DELCONF) {             // asking: only Y deletes
     if (k.ASCII == 'y' || k.ASCII == 'Y') {
@@ -5217,7 +5622,7 @@ static void wifiDlgKey(const VirtualKeyItem& k, bool enter, bool hot) {
     case WF_FORGET:
       cfgSsid[0] = 0; cfgPass[0] = 0; pendSsid[0] = 0; pendPass[0] = 0;
       prefs.remove("ssid"); prefs.remove("pass");
-      client->stop(); sessionUp = false; sessionWanted = false;
+      sessEndAll("Saved WiFi network forgotten", false);
       WiFi.disconnect();
       strlcpy(wfMsg, "Saved WiFi network forgotten", sizeof wfMsg); wfMsgBad = false;
       wfSel = WF_SCAN;
@@ -5314,7 +5719,7 @@ static void menuKey(const VirtualKeyItem& k) {
     case M_CONN: {                       // host list
       if (csel >= connCount) csel = connCount ? connCount - 1 : 0;
       if (hot) { mstate = M_SETUP; ssel = 0; return; }
-      if (f3) { if (sessionUp) closeMenu(); return; }
+      if (f3) { if (backSess() >= 0) switchSession(backSess()); return; }
       // With an admin password set, adding, editing or deleting a host first
       // asks for it (once per boot), then the key runs.
       if (cfgLocked() && hostKeyNeedsPw(k.ASCII, k.vk == VK_DELETE, connCount > 0, enter)) { askUnlock(k); return; }
@@ -5326,7 +5731,6 @@ static void menuKey(const VirtualKeyItem& k) {
       else if ((k.ASCII == 'e' || k.ASCII == 'E') && connCount) beginEdit(csel);
       else if (k.vk == VK_DELETE || k.ASCII == 'd' || k.ASCII == 'D') beginDelete(csel);
       else if (enter) {
-        DBGLOG("host list: Enter, csel=%d of %d, ssid set=%d", csel, connCount, (int)(cfgSsid[0] != 0));   // DEBUG-CONNECT
         if (connCount) connectTo(csel); else beginEdit(-1);
       }
       break;
@@ -5335,7 +5739,7 @@ static void menuKey(const VirtualKeyItem& k) {
     case M_SETUP: {                      // Setup and Utility
       int n = suCount();
       if (ssel >= n) ssel = n - 1;
-      if (f3 || hot) { if (sessionUp) closeMenu(); else mstate = M_CONN; return; }
+      if (f3 || hot) { if (sessLive(fgSess)) closeMenu(); else mstate = M_CONN; return; }
       if (k.vk == VK_UP) ssel = (ssel + n - 1) % n;
       else if (k.vk == VK_DOWN || k.vk == VK_TAB) ssel = (ssel + 1) % n;
       else if (k.vk == VK_HOME) ssel = 0;
@@ -5350,8 +5754,14 @@ static void menuKey(const VirtualKeyItem& k) {
           case SU_AIDMAP:     mstate = M_AIDMAP; break;
           case SU_KEYS:       mstate = M_KEYS; break;
           case SU_HELP:       mstate = M_HELP; break;
-          case SU_HOSTS:      mstate = M_CONN; break;
-          case SU_RESUME:     closeMenu(); return;
+          case SU_HOSTS: {            // a new connection: never in place of an open one
+            int n = sessFree();
+            if (!sessLive(fgSess)) n = fgSess;
+            if (n >= 0) switchSession(n);
+            else snprintf(mmsg, sizeof mmsg, "All %d sessions are in use - press Alt+F5 and disconnect one", nSess);
+            return;
+          }
+          case SU_RESUME:     if (backSess() >= 0) switchSession(backSess()); return;
           case SU_DISCONNECT: disconnectSession(); ssel = SU_HOSTS; break;
         }
       }
@@ -5415,14 +5825,14 @@ static void menuKey(const VirtualKeyItem& k) {
       else if (k.ASCII == ' ' || enter || k.vk == VK_BACKSPACE) {   // next AID; Backspace: previous
         keyAid[asel] = (keyAid[asel] + (k.vk == VK_BACKSPACE ? AIDC_COUNT - 1 : 1)) % AIDC_COUNT;
         saveKeymap();
-        snprintf(mmsg, sizeof mmsg, "%s now sends %s", AK_NAME[asel], keyAid[asel] ? AIDC_NAME[keyAid[asel]] : "nothing");
+        snprintf(mmsg, sizeof mmsg, "%s: now %s", AK_NAME[asel], akFnText(keyAid[asel]));
       } else if (k.ASCII == 'd' || k.ASCII == 'D') {
         keyAid[asel] = aidDefault(asel); saveKeymap();
-        snprintf(mmsg, sizeof mmsg, "%s back to %s", AK_NAME[asel], AIDC_NAME[keyAid[asel]]);
+        snprintf(mmsg, sizeof mmsg, "%s: back to %s", AK_NAME[asel], akFnText(keyAid[asel]));
       } else if (k.ASCII == 'r' || k.ASCII == 'R') {
         for (int i = 0; i < AK_COUNT; i++) keyAid[i] = aidDefault(i);
         saveKeymap();
-        snprintf(mmsg, sizeof mmsg, "All AID keys back to the factory mapping");
+        snprintf(mmsg, sizeof mmsg, "All keys back to the factory mapping");
       }
       break;
 
@@ -5443,8 +5853,15 @@ static void menuTick() {
     if (mstate == M_PWDLG) { strlcpy(pwErr, "Wrong password - type it again", sizeof pwErr); menuDirty = true; }
   }
   {                                                  // redraw when WiFi/session state changes (status line)
-    uint32_t sig = (uint32_t)WiFi.status() | (sessionUp ? 0x100 : 0);
+    uint32_t sig = (uint32_t)WiFi.status();
+    for (int i = 0; i < nSess; i++) sig = sig * 31 + sess[i]->state;
     if (sig != lastSig) { lastSig = sig; menuDirty = true; }
+  }
+  // The session under the menu ended: say why, once a screen with a message
+  // line is showing (dialogs finish first).
+  if (cs->endNew && isBase(mstate)) {
+    strlcpy(mmsg, cs->endMsg, sizeof mmsg);
+    cs->endNew = false; menuDirty = true;
   }
   if (mstate == M_SCANNING) {
     int n = WiFi.scanComplete();
@@ -5498,89 +5915,175 @@ static void wifiService() {
   if (!cfgSsid[0] || WiFi.status() == WL_CONNECTED) return;
   if (netLastTry == 0 || millis() - netLastTry > 10000) {
     netLastTry = millis();
-    DBGLOG("wifiService: WiFi.begin('%s'), status was %d", cfgSsid, (int)WiFi.status());   // DEBUG-CONNECT
+    // Serial only: repeated every 10 s while the network is away, and each
+    // DBGLOG line is a flash write.
+    Serial.printf("wifiService: WiFi.begin('%s'), status was %d\n", cfgSsid, (int)WiFi.status());
     WiFi.disconnect();
     WiFi.begin(cfgSsid, cfgPass[0] ? cfgPass : nullptr);
   }
 }
 
-// Read and process everything the 3270 host has sent. Also used while the
-// VT100 screen is shown, so the 3270 session stays alive in the background.
+// ---- connecting ----
+// Between psramFirst(true) and psramFirst(false) malloc and new put blocks
+// over 1 KB into PSRAM. Normally that starts at 4 KB; used around the TLS
+// context (2.2 KB) and the receive buffer of a plain connection (1.4 KB),
+// which would otherwise take scarce internal RAM for every session.
+static void psramFirst(bool on) {
+  if (psramFound()) heap_caps_malloc_extmem_enable(on ? 1024 : CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);
+}
+
+// Look up the host and connect, as described in connJob. Runs in the connect
+// task: it must only touch connJob, never cs (or a name that stands for a
+// part of it), prefs, the log or the screen.
+static void connRun() {
+  ConnJob& j = connJob;
+  // Not WiFi.hostByName: that can do one lookup at a time, and the main loop
+  // uses it for telnet and ping.
+  struct addrinfo want = {}, *found = nullptr;
+  want.ai_family = AF_INET; want.ai_socktype = SOCK_STREAM;
+  if (lwip_getaddrinfo(j.host, nullptr, &want, &found) != 0 || !found) return;
+  IPAddress ip(((struct sockaddr_in*)found->ai_addr)->sin_addr.s_addr);
+  lwip_freeaddrinfo(found);
+  if (j.cancel) return;
+  if (j.tls) {
+    psramFirst(true);
+    WiFiClientSecure* t = new WiFiClientSecure();
+    psramFirst(false);
+    j.conn = t;
+    t->setInsecure();                    // chain not checked: connFinish checks the pinned certificate
+    t->setHandshakeTimeout(15);
+    t->setTimeout(8);
+    j.ok = t->connect(ip, j.port, j.host, nullptr, nullptr, nullptr);   // host: the name for SNI
+  } else {
+    j.conn = new WiFiClient();
+    j.ok = j.conn->connect(ip, j.port, 5000);
+    if (j.ok) j.conn->setNoDelay(true);
+  }
+  if (!j.ok) return;
+  // Keepalive: a host or network that vanished without a word is noticed
+  // after about 90 s, even when nothing is sent.
+  int fd = j.conn->fd(), on = 1, idle = 60, gap = 10, tries = 3;
+  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &gap, sizeof gap);
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof tries);
+}
+
+// The task does not delete itself: that leaves freeing the stack to the idle
+// task, which hardly ever runs beside our busy loop(). connFinish deletes it,
+// and the memory is back at once.
+static void connTask(void*) {
+  connRun();
+  connJob.done = true;                   // nothing in connJob is touched after this
+  for (;;) vTaskSuspend(nullptr);
+}
+
+// Main loop: take over the result of connRun.
+static void connFinish() {
+  ConnJob& j = connJob;
+  unsigned stackFree = 0;                // least free stack of the task, 0 = ran in the main loop
+  if (connTaskH) {
+    stackFree = uxTaskGetStackHighWaterMark(connTaskH);
+    vTaskDelete(connTaskH);
+    connTaskH = nullptr;
+  }
+  WiFiClient* c = j.conn;                // ours from here on
+  j.conn = nullptr;
+  connBusy = false;
+  if (j.cancel) {                        // closed while connecting; the slot may have moved on
+    DBGLOG("connFinish: cancelled after %lu ms", (unsigned long)(millis() - j.t0));   // DEBUG-CONNECT
+    delete c;                            // closes it too
+    return;
+  }
+  cs = sess[j.slot];
+  char why[72] = "";
+  if (!j.ok) {
+    Serial.println("net: connect failed");
+    if (j.tls) snprintf(why, sizeof why, "TLS connection to %.24s failed", curConnName);
+    else snprintf(why, sizeof why, "Could not connect to %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
+  } else if (j.tls) tlsPinOk(static_cast<WiFiClientSecure*>(c), why, sizeof why);
+  if (why[0]) {
+    delete c;
+    sessEnd(SS_DROPPED, why, true);
+  } else {
+    client = c;
+    cs->state = SS_UP;
+    strlcpy(netPeerIp, client->remoteIP().toString().c_str(), sizeof netPeerIp);   // for the info window
+    onConnected();
+  }
+  DBGLOG("connFinish: S%d tls=%d %s after %lu ms, %d sessions, free %u largest %u lowest %u, task stack left %u", j.slot + 1,
+         (int)j.tls, sessUp() ? "OK" : "FAILED", (unsigned long)(millis() - j.t0), sessOpen(), DBGHEAP(),
+         (unsigned)heap_caps_get_minimum_free_size(MEM_INT8), stackFree);   // DEBUG-CONNECT
+  cs = sess[fgSess];
+}
+
+// Start connecting session n.
+static void connBegin(int n) {
+  ConnJob& j = connJob;
+  cs = sess[n];
+  // A connection that runs out of memory half way takes the whole board down.
+  size_t mem = free8();
+  if (mem < CONN_MIN_FREE) {
+    DBGLOG("connBegin: refused, %d sessions, free %u largest %u", sessOpen(), DBGHEAP());   // DEBUG-CONNECT
+    sessEnd(SS_DROPPED, "Not enough memory for this session - close another one", true);
+    cs = sess[fgSess];
+    return;
+  }
+  cs->state = SS_CONNECTING;
+  setStatus(ST_CONNECTING);
+  tlsFp[0] = 0;
+  Serial.printf("net: connecting to %s:%u (wifi ip %s)\n", cfgHost, (unsigned)cfgPort, WiFi.localIP().toString().c_str());
+  j.slot = n;
+  strlcpy(j.host, cfgHost, sizeof j.host);
+  j.port = cfgPort; j.tls = cfgTls;
+  j.conn = nullptr; j.ok = false; j.cancel = false; j.done = false;
+  j.t0 = millis();
+  cs = sess[fgSess];
+  connBusy = true;
+  // Same core as loop(), so that connFinish can free the task at once.
+  if (mem >= CONN_MIN_FREE + CONN_STACK &&
+      xTaskCreatePinnedToCore(connTask, "conn3270", CONN_STACK, nullptr, 1, &connTaskH, xPortGetCoreID()) == pdPASS) return;
+  // No memory for the task: connect right here. Everything waits meanwhile.
+  connTaskH = nullptr;
+  Serial.println("net: no memory for the connect task, connecting in the main loop");
+  if (!menuMode && !vtMode && overlay == OV_NONE) render();   // show CONNECTING
+  connRun();
+  connFinish();
+}
+
+// Read and process what the 3270 host has sent, at most 4 KB per call so that
+// a busy session can't hold up the keyboard or the other sessions.
 static void hostRead() {
   uint8_t buf[512];
+  int budget = 4096;
   int avail;
-  while ((avail = client->available()) > 0) {
+  while (budget > 0 && (avail = client->available()) > 0) {
+    bool first = netRx == 0;             // the first read allocates the receive buffer
+    if (first) psramFirst(true);
     int n = client->read(buf, avail > (int)sizeof buf ? sizeof buf : avail);
+    if (first) psramFirst(false);
     if (n <= 0) break;
     netRx += n; netLastRxAt = millis();
     for (int i = 0; i < n; i++) telnetByte(buf[i]);
+    budget -= n;
   }
 }
 
-static void hostService() {
-  if (!sessionWanted) { openMenu(); return; }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    if (!wifiWaitStart) { wifiWaitStart = millis(); DBGLOG("hostService: waiting for WiFi, status %d", (int)WiFi.status()); }   // DEBUG-CONNECT
-    if (millis() - wifiWaitStart > 30000) {          // WiFi didn't come up: back to the menu
-      DBGLOG("hostService: WiFi timeout after 30 s, status %d", (int)WiFi.status());   // DEBUG-CONNECT
-      wifiWaitStart = 0;
-      sessionWanted = false;
-      client->stop(); sessionUp = false;   // the old session can't survive; don't leave it half-open
-      kbLocked = true;
-      snprintf(mmsg, sizeof mmsg, "WiFi did not connect - check WiFi settings");
-      openMenu();
-      return;
-    }
-    if (connStatus[0] != 'W') setStatus("WIFI...");
-    wifiService();
-    return;
-  }
-  wifiWaitStart = 0;
-
-  if (!sessionUp) {
-    setStatus("CONNECTING"); render();
-    Serial.printf("net: connecting to %s:%u (wifi ip %s)\n", cfgHost, (unsigned)cfgPort, WiFi.localIP().toString().c_str());
-    DBGLOG("hostService: connecting %s:%u tls=%d ip %s heap %u largest %u", cfgHost, (unsigned)cfgPort, (int)cfgTls,
-           WiFi.localIP().toString().c_str(), DBGHEAP());   // DEBUG-CONNECT
-    uint32_t dbgT0 = millis();   // DEBUG-CONNECT
-    bool ok;
-    if (cfgTls) ok = tlsConnect();
-    else {
-      client = &plainClient;
-      ok = plainClient.connect(cfgHost, cfgPort, 5000);
-      if (ok) plainClient.setNoDelay(true);
-    }
-    DBGLOG("hostService: connect %s after %lu ms, tlsErr='%s' errno %d heap %u largest %u", ok ? "OK" : "FAILED",
-           (unsigned long)(millis() - dbgT0), tlsErr, errno, DBGHEAP());   // DEBUG-CONNECT
-    if (ok) {
-      strlcpy(netPeerIp, client->remoteIP().toString().c_str(), sizeof netPeerIp);   // for the info window
-      sessionUp = true;
-      onConnected();
-    } else {
-      Serial.println("net: connect failed");
-      sessionWanted = false;
-      if (cfgTls && tlsErr[0]) strlcpy(mmsg, tlsErr, sizeof mmsg);
-      else snprintf(mmsg, sizeof mmsg, "Could not connect to %s (%s:%u)", curConnName, cfgHost, (unsigned)cfgPort);
-      setStatus("OFFLINE");
-      openMenu();
-    }
-    return;
-  }
-
-  if (!client->connected()) {            // closed by the host (logoff, reset, ...)
-    DBGLOG("hostService: closed after %lu ms, rx %lu tx %lu txFailed=%d heap %u largest %u", (unsigned long)(millis() - netConnAt),
+// One pass over session cs: notice a closed connection, read, answer.
+static void sessStep() {
+  if (!sessUp()) return;
+  // Closed by the host (logoff, reset, ...). What it sent before closing is
+  // read first: hostRead may have left some behind.
+  if (!netAlive() && client->available() <= 0) {
+    DBGLOG("sessStep: closed after %lu ms, rx %lu tx %lu txFailed=%d heap %u largest %u", (unsigned long)(millis() - netConnAt),
            (unsigned long)netRx, (unsigned long)netTx, (int)netTxFailed, DBGHEAP());   // DEBUG-CONNECT
     Serial.printf("net: connection closed after %lu ms (received %lu bytes)%s\n",
                   (unsigned long)(millis() - netConnAt), (unsigned long)netRx,
                   netTxFailed ? " - send failed" : "");
-    client->stop();
-    sessionUp = false; sessionWanted = false;
-    if (netTxFailed) snprintf(mmsg, sizeof mmsg, "Connection to %s lost (send failed)", curConnName);
-    else             snprintf(mmsg, sizeof mmsg, "Connection to %s closed by host", curConnName);
-    setStatus("OFFLINE");
-    kbLocked = true;
-    openMenu();
+    char why[72];
+    snprintf(why, sizeof why, netTxFailed ? "Connection to %s lost (send failed)"
+                                          : "Connection to %s closed by host", curConnName);
+    sessEnd(SS_DROPPED, why, true);
     return;
   }
 
@@ -5592,6 +6095,69 @@ static void hostService() {
     locOn[1] = true;
     txIAC(T_WILL, O_TTYPE);
   }
+}
+
+// Serve every session, whatever is on the screen (3270, menu, VT100). It never
+// draws or opens a menu itself: hostService does that for the session on the
+// screen. cs walks over the sessions here and is put back before returning.
+static void sessService() {
+#if DBG_CONNECT   // DEBUG-CONNECT: each time the least free internal RAM falls by another 1 KB below 20 KB
+  static uint32_t memAt = 0; static size_t memLow = 20480;
+  if (millis() - memAt > 1000) {
+    memAt = millis();
+    size_t low = heap_caps_get_minimum_free_size(MEM_INT8);
+    if (low + 1024 <= memLow) { memLow = low; DBGLOG("memory: lowest free %u, %d sessions", (unsigned)low, sessOpen()); }
+  }
+#endif
+  if (connBusy && connJob.done) connFinish();
+  bool live = false;
+  for (int i = 0; i < nSess; i++) if (sessLive(i)) live = true;
+  if (!live) { wifiWaitStart = 0; return; }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiWaitStart) { wifiWaitStart = millis(); DBGLOG("sessService: waiting for WiFi, status %d", (int)WiFi.status()); }   // DEBUG-CONNECT
+    if (millis() - wifiWaitStart > 30000) {          // WiFi didn't come up: the sessions can't survive
+      DBGLOG("sessService: WiFi timeout after 30 s, status %d", (int)WiFi.status());   // DEBUG-CONNECT
+      wifiWaitStart = 0;
+      sessEndAll("WiFi did not connect - check WiFi settings", true);
+      return;
+    }
+    for (int i = 0; i < nSess; i++) {
+      cs = sess[i];
+      if (sessLive(i) && connStatus != ST_WIFI) setStatus(ST_WIFI);
+    }
+    cs = sess[fgSess];
+    if (!menuMode) wifiService();        // the menu retries by itself where that is safe
+    return;
+  }
+  wifiWaitStart = 0;
+
+  for (int i = 0; i < nSess; i++) {
+    cs = sess[i];
+    if (connStatus == ST_WIFI) setStatus(sessUp() ? ST_ONLINE : ST_CONNECTING);   // WiFi is back
+    sessStep();
+  }
+  cs = sess[fgSess];
+
+  if (!connBusy) {                       // next session to connect: the one on the screen goes first
+    int n = -1;
+    for (int i = 0; i < nSess; i++)
+      if (sess[i]->state == SS_WAIT && (n < 0 || i == fgSess)) n = i;
+    if (n >= 0) connBegin(n);
+  }
+  // The others have to wait, possibly behind a connect that was cancelled.
+  for (int i = 0; i < nSess; i++) {
+    cs = sess[i];
+    if (cs->state == SS_WAIT && connStatus != ST_WAITING) setStatus(ST_WAITING);
+  }
+  cs = sess[fgSess];
+}
+
+// 3270 screen only: when its session has ended or failed, go to the host list
+// and say why.
+static void hostService() {
+  if (sessLive(fgSess) || overlay == OV_SESS) return;   // the window shows it; afterwards
+  openHostList();
 }
 
 // ---------------------------------------------------------------------------
@@ -5682,7 +6248,7 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.1.3 build 73 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.2.0 build 75 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
@@ -5822,14 +6388,15 @@ static void drawInfo() {
   const int cols = 52, w = cols * CELL_W, fh = popFontH, lh = fh + 2;
   const int lines = 8, h = (lines + 2) * lh + 16;
   int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
-  int ty = ovFrame(x, y, w, h, "Session information");
   char b[cols + 1], t[24];
+  snprintf(b, sizeof b, "Session %d information", fgSess + 1);
+  int ty = ovFrame(x, y, w, h, b);
   uint32_t now = millis();
   // each line at most 50 characters so it stays inside the window
   canvas.setPenColor(Color::BrightCyan);
   snprintf(b, sizeof b, "Host      : %.38s", cfgHost);                      canvas.drawText(x + 8, ty + 0 * lh, b);
-  snprintf(b, sizeof b, "Address   : %s  port %u", sessionUp ? netPeerIp : "-", (unsigned)cfgPort); canvas.drawText(x + 8, ty + 1 * lh, b);
-  if (sessionUp && cfgTls) {
+  snprintf(b, sizeof b, "Address   : %s  port %u", sessUp() ? netPeerIp : "-", (unsigned)cfgPort); canvas.drawText(x + 8, ty + 1 * lh, b);
+  if (sessUp() && cfgTls) {
     canvas.setPenColor(Color::BrightGreen);
     snprintf(b, sizeof b, "Security  : TLS, certificate %.16s...", tlsFp);
   } else {
@@ -5843,7 +6410,7 @@ static void drawInfo() {
   if (netLastRxAt) { fmtAge(t, sizeof t, now - netLastRxAt); snprintf(b, sizeof b, "Last byte : %s ago", t); }
   else snprintf(b, sizeof b, "Last byte : none received yet");
   canvas.drawText(x + 8, ty + 5 * lh, b);
-  fmtAge(t, sizeof t, now - netConnAt);
+  if (sessUp()) fmtAge(t, sizeof t, now - netConnAt); else strlcpy(t, "-", sizeof t);
   snprintf(b, sizeof b, "Connected : %s  (%s)", t, termType());              canvas.drawText(x + 8, ty + 6 * lh, b);
   canvas.setPenColor(Color::BrightGreen);
   canvas.drawText(x + 8, ty + 7 * lh + 4, "Alt+F11 or any key: close");
@@ -6113,6 +6680,7 @@ static void pingKey(const VirtualKeyItem& k) {
 // ---------------------------------------------------------------------------
 constexpr int VT_ROWS = 24, VT_COLS = 80;
 static WiFiClient vtClient;
+static bool vtAlive() { errno = 0; return vtClient.connected(); }   // errno: see netAlive
 // The VT100 screen carries one session at a time: telnet (Alt+F8) or SSH (Alt+F6).
 static uint8_t vtProto = VP_TELNET;
 constexpr uint8_t VT_SESSION = 3;      // vtStage: 0 host, 1 port, 2 user (SSH only), 3 session
@@ -6213,7 +6781,9 @@ static void vtReset() {
 // terminal and answered there, the way OpenSSH does it.
 // ---------------------------------------------------------------------------
 constexpr uint32_t SSH_STACK = 32768, SSH_STACK_MIN = 24576;   // task stacks must be internal RAM
-constexpr uint32_t SSH_KEEP_FREE = 16384;   // internal RAM left for WiFi after a task starts
+// Internal RAM that has to stay free for WiFi and the 3270 sessions after an
+// SSH task starts: the larger stack is used only while there is plenty.
+constexpr uint32_t SSH_KEEP_FREE = 16384, SSH_KEEP_MIN = 6144;
 static StreamBufferHandle_t sshRx = nullptr, sshTx = nullptr;
 static volatile bool admAlive = false;  // SSH admin session task running (see admService)
 static volatile bool sshAlive = false;  // client task running
@@ -6222,17 +6792,20 @@ static char sshHost[64], sshUser[33];
 static int  sshPort = 22;
 static bool libsshReady = false;
 
-// Start an SSH task with the largest stack that still leaves SSH_KEEP_FREE
-// bytes of internal RAM for WiFi and lwIP; false if there is not enough.
+// Start an SSH task with the largest stack that leaves enough internal RAM;
+// false if even the smaller one does not.
 static bool sshSpawn(TaskFunction_t fn, const char* name) {
   for (uint32_t st : {SSH_STACK, SSH_STACK_MIN}) {
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < st ||
-        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < st + SSH_KEEP_FREE) continue;
-    if (xTaskCreatePinnedToCore(fn, name, st, nullptr, 1, nullptr, 0) == pdPASS) return true;
+    uint32_t keep = st == SSH_STACK ? SSH_KEEP_FREE : SSH_KEEP_MIN;
+    if (heap_caps_get_largest_free_block(MEM_INT8) < st || free8() < st + keep) continue;
+    if (xTaskCreatePinnedToCore(fn, name, st, nullptr, 1, nullptr, 0) == pdPASS) {
+      DBGLOG("%s: started with %u bytes of stack, %d sessions, free %u largest %u", name, (unsigned)st, sessOpen(), DBGHEAP());   // DEBUG-CONNECT
+      return true;
+    }
   }
   Serial.printf("%s: not enough internal RAM (free %u, largest block %u)\n", name,
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+                (unsigned)free8(), (unsigned)heap_caps_get_largest_free_block(MEM_INT8));
+  DBGLOG("%s: not enough memory, %d sessions, free %u largest %u", name, sessOpen(), DBGHEAP());   // DEBUG-CONNECT
   return false;
 }
 
@@ -6437,7 +7010,7 @@ static bool sshStart() {
 static void vtSend(const char* d, int n) {
   if (!vtUp) return;
   if (vtProto == VP_SSH) { xStreamBufferSend(sshTx, d, n, 0); return; }   // to the SSH task
-  if (vtClient.connected()) vtClient.write((const uint8_t*)d, n);
+  if (vtAlive()) vtClient.write((const uint8_t*)d, n);
 }
 static void vtSendStr(const char* d) { vtSend(d, strlen(d)); }
 
@@ -6611,7 +7184,7 @@ static void vtByte(uint8_t c) {
 }
 
 // Telnet decoding for the VT100 connection.
-static void vtTnSend3(uint8_t cmd, uint8_t opt) { uint8_t b[3] = {T_IAC, cmd, opt}; if (vtClient.connected()) vtClient.write(b, 3); }
+static void vtTnSend3(uint8_t cmd, uint8_t opt) { uint8_t b[3] = {T_IAC, cmd, opt}; if (vtAlive()) vtClient.write(b, 3); }
 
 static void vtTelnetByte(uint8_t b) {
   switch (vtTn) {
@@ -6670,7 +7243,7 @@ static void vtPump() {
     }
     return;
   }
-  if (!vtClient.connected() && !vtClient.available()) {
+  if (!vtAlive() && !vtClient.available()) {
     vtUp = false; vtClient.stop();
     snprintf(vtMsg, sizeof vtMsg, "Connection closed by host");
     vtDirty[VT_ROWS] = true;
@@ -6699,7 +7272,7 @@ static void vtConnect() {
     vtReset();
     vtStage = VT_SESSION;
     vtUp = sshStart();
-    if (!vtUp) snprintf(vtMsg, sizeof vtMsg, "Not enough memory for an SSH session");
+    if (!vtUp) snprintf(vtMsg, sizeof vtMsg, "Not enough memory - close a session");
     vtDirty[VT_ROWS] = true;
     return;
   }
@@ -6744,7 +7317,7 @@ static void vtDrawForm() {
     mline(5, b, vtStage == 2 ? Color::BrightGreen : Color::White);
   }
   if (vtMsg[0]) mline(7, vtMsg, Color::BrightRed);
-  snprintf(b, sizeof b, "The 3270 session keeps running. Alt+F%d switches between the screens.", key);
+  snprintf(b, sizeof b, "The 3270 sessions keep running. Alt+F%d switches between the screens.", key);
   mline(9, b, Color::BrightCyan);
   if (ssh) mline(10, "The password and new host keys are asked for in the terminal.", Color::BrightCyan);
   snprintf(b, sizeof b, "Enter: next / connect   Bksp: delete   Esc or Alt+F%d: back to 3270", key);
@@ -6842,9 +7415,10 @@ static void vtKey(const VirtualKeyItem& k) {
   // The other Alt+F keys belong to the terminal, never to the host: Alt+F2,
   // F3, F9, F10, F11 and F12 switch to the 3270 screen and open their window
   // or the setup menu there (the telnet/SSH session keeps running); the
-  // unassigned ones (F4, F5, F7) do nothing. Alt+F1 opens the game.
+  // unassigned ones (F4, F7) do nothing. Alt+F1 opens the game. Alt+F5 and
+  // Ctrl+1 to Ctrl+4 (sessions) never get here: see handleKey.
   if (KALT(k) && k.vk >= VK_F1 && k.vk <= VK_F12) {
-    if (k.vk == VK_F1 || k.vk == VK_F2 || k.vk == VK_F3 || (k.vk >= VK_F9 && k.vk <= VK_F12)) { leaveVt(); handleKey(k); }
+    if (k.vk == VK_F1 || k.vk == VK_F2 || k.vk == VK_F3 || (k.vk >= VK_F9 && k.vk <= VK_F12)) { leaveVt(); dispatchKey(k); }
     return;
   }
   if (vtStage < VT_SESSION) {            // host / port (/ user) form
@@ -7007,6 +7581,84 @@ static void cursorKey(const VirtualKeyItem& k) {
     if (curSel == 2) { cfgFieldDots = !cfgFieldDots; prefs.putBool("fdots", cfgFieldDots); }
   } else return;
   ovDirty = true;
+}
+
+// ---- sessions (Alt+F5) ----
+// One line per session; the bar chooses, Enter switches. Once the frame is
+// drawn only lines that changed are drawn again, so nothing flickers while
+// the window follows the sessions.
+static int      swSel = 0;               // chosen session
+static bool     swAsk = false;           // asking whether to disconnect it
+static bool     swTouch = false;         // a key changed something: look at once
+static uint32_t swHash[MAXSESS + 1];     // what each line shows; the last one is the help line
+
+static const char* sessStateName(int n) {
+  static const char* const t[] = {"Empty", "Waiting", "Connecting", "Connected", "Dropped"};
+  return t[sessState(n)];
+}
+
+static void drawSessWin() {
+  const int fh = popFontH, lh = fh + 6, w = (SW_TEXT + 2) * CELL_W, h = (fh + 8) + (nSess + 4) * lh + 8;
+  const int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2, ty = y + fh + 8, tx = x + CELL_W;
+  char b[SW_TEXT + 26];
+  if (ovDirty) {
+    ovFrame(x, y, w, h, "Sessions");
+    canvas.setPenColor(Color::BrightCyan);
+    canvas.drawText(tx, ty, SW_HEAD);
+    canvas.setPenColor(Color::BrightGreen);
+    snprintf(b, sizeof b, "Ctrl+1 to Ctrl+%d: switch directly   Esc or Alt+F5: close", nSess);
+    canvas.drawText(tx + CELL_W, ty + (nSess + 3) * lh, b);
+    memset(swHash, 0, sizeof swHash);
+    ovDirty = false;
+  }
+  for (int i = 0; i < nSess; i++) {
+    int st = sessState(i);
+    bool sel = (i == swSel);
+    {
+      OnSess on(i);
+      sessRow(b, i + 1, i == fgSess, st == SS_EMPTY ? "" : curConnName[0] ? curConnName : "?", cfgHost, cfgPort,
+              cfgTls && st != SS_EMPTY, sessStateName(i), cs->alarmPending);
+    }
+    uint32_t hash = fnv1a(b) ^ (sel ? 1 : 0);
+    if (hash == swHash[i]) continue;
+    swHash[i] = hash;
+    canvas.setBrushColor(sel ? Color::BrightGreen : Color::Black);
+    canvas.setPenColor(sel ? Color::Black : st == SS_UP ? Color::BrightWhite : st == SS_DROPPED ? Color::BrightRed :
+                       st == SS_EMPTY ? Color::BrightCyan : Color::BrightYellow);
+    canvas.drawText(tx, ty + (i + 1) * lh, b);
+  }
+  canvas.setBrushColor(Color::Black);
+  char t[SW_TEXT + 1];
+  if (swAsk) snprintf(t, sizeof t, "Disconnect session %d?   Y: yes   any other key: no", swSel + 1);
+  else snprintf(t, sizeof t, "Up/Down or 1-%d: choose   Enter: switch   D: disconnect", nSess);
+  uint32_t hash = fnv1a(t);
+  if (hash != swHash[MAXSESS]) {
+    swHash[MAXSESS] = hash;
+    snprintf(b, sizeof b, "%-*s", SW_TEXT - 2, t);   // to the full width, over the old text
+    canvas.setPenColor(swAsk ? Color::BrightYellow : Color::BrightGreen);
+    canvas.drawText(tx + CELL_W, ty + (nSess + 2) * lh, b);
+  }
+}
+
+static void sessKey(const VirtualKeyItem& k) {
+  swTouch = true;
+  if (k.vk == VK_LCTRL || k.vk == VK_RCTRL || k.vk == VK_LSHIFT || k.vk == VK_RSHIFT || k.vk == VK_LALT || k.vk == VK_RALT) return;
+  if (swAsk) {
+    swAsk = false;
+    if (k.ASCII == 'y' || k.ASCII == 'Y') closeSession(swSel);
+    return;
+  }
+  if (k.vk == VK_ESCAPE) closeOverlay();
+  else if (k.vk == VK_UP) swSel = (swSel + nSess - 1) % nSess;
+  else if (k.vk == VK_DOWN) swSel = (swSel + 1) % nSess;
+  else if (k.vk == VK_HOME) swSel = 0;
+  else if (k.vk == VK_END) swSel = nSess - 1;
+  else if (k.ASCII >= '1' && k.ASCII < '1' + nSess) swSel = k.ASCII - '1';
+  else if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) switchSession(swSel);   // closes the window
+  else if (k.ASCII == 'd' || k.ASCII == 'D') {
+    if (sessLive(swSel)) swAsk = true;
+    else closeSession(swSel);            // dropped: just free the slot
+  }
 }
 
 // ---- Drone Picket (Alt+F1) ----
@@ -7277,6 +7929,7 @@ static void openOverlay(uint8_t which) {
   ovDirty = true;
   if (which == OV_CALC) rpnBtn = -1;
   if (which == OV_CURSOR) curLockedMsg = false;   // a lock note from last time is stale
+  if (which == OV_SESS) { swSel = fgSess; swAsk = false; }
 }
 
 static void pingStop();
@@ -7295,6 +7948,7 @@ static void overlayKey(const VirtualKeyItem& k) {
   if (overlay == OV_AIDS) { aidsKey(k); return; }
   if (overlay == OV_CURSOR) { cursorKey(k); return; }
   if (overlay == OV_GAME) { gameKey(k); return; }
+  if (overlay == OV_SESS) { sessKey(k); return; }
   if (k.vk == VK_ESCAPE) { closeOverlay(); return; }
   char c = 0;
   if (k.vk == VK_RETURN || k.vk == VK_KP_ENTER) c = '\r';
@@ -7319,6 +7973,10 @@ static void overlayTick() {
     if (now - gmLast >= GM_FRAME_MS) { gmLast = now; gmStep(); }
     return;
   }
+  if (overlay == OV_SESS) {             // look for changes four times a second, and after a key
+    if (ovDirty || swTouch || now - ovLastDraw > 250) { swTouch = false; ovLastDraw = now; drawSessWin(); }
+    return;
+  }
   if (!ovDirty) return;
   ovDirty = false; ovLastDraw = now;
   if (overlay == OV_INFO) drawInfo(); else if (overlay == OV_PING) drawPing();
@@ -7334,9 +7992,24 @@ static void* bigAlloc(size_t n) {
   return p;
 }
 static void allocBuffers() {
-  chb = (uint8_t*)bigAlloc(MAXN); fab = (uint8_t*)bigAlloc(MAXN);
-  xfg = (uint8_t*)bigAlloc(MAXN); xhl = (uint8_t*)bigAlloc(MAXN);
+  if (!psramFound()) nSess = 1;         // the screens and record buffers of more would not fit
+  for (int i = 0; i < nSess; i++) {
+    cs = sess[i] = (Session*)bigAlloc(sizeof(Session));   // all zero to start with
+    chb = (uint8_t*)bigAlloc(MAXN); fab = (uint8_t*)bigAlloc(MAXN);
+    xfg = (uint8_t*)bigAlloc(MAXN); xhl = (uint8_t*)bigAlloc(MAXN);
+    ROWS = 24; N = ROWS * COLS;
+    kbLocked = true;
+    connStatus = ST_OFFLINE;
+    cfgPort = 3270;
+    strlcpy(netPeerIp, "-", sizeof netPeerIp);
+  }
+  cs = sess[fgSess];
   outb = (uint8_t*)bigAlloc(OUTB_SIZE);
+  saved = (SavedConn*)bigAlloc(MAXCONN * sizeof(SavedConn));
+  mcache = (MenuRow*)bigAlloc(MENU_LINES * sizeof(MenuRow));
+#if DBG_CONNECT   // DEBUG-CONNECT
+  dbgBuf = (char*)bigAlloc(DBG_SIZE);
+#endif
   vtCh = (char(*)[VT_COLS])bigAlloc(VT_ROWS * VT_COLS);
   vtAt = (uint8_t(*)[VT_COLS])bigAlloc(VT_ROWS * VT_COLS);
 }
@@ -7482,12 +8155,19 @@ static void admExec(char* line) {
     ao("uptime   %lu min\n", (unsigned long)(millis() / 60000));
     ao("WiFi     %s %s", cfgSsid[0] ? cfgSsid : "(not set)", wup ? "connected" : "not connected");
     if (wup) ao(", IP %s, %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    ao("\n3270     %s", sessionUp ? "connected to " : "no session");
-    if (sessionUp) ao("%s (%s:%u)%s", curConnName, cfgHost, (unsigned)cfgPort, cfgTls ? " TLS" : "");
+    bool any = false;
+    for (int i = 0; i < nSess; i++) {     // one line per session; * = on the screen
+      if (sessState(i) == SS_EMPTY) continue;
+      OnSess on(i);
+      ao("\n3270 S%d%c %s (%s:%u)%s %s", i + 1, i == fgSess ? '*' : ' ', curConnName, cfgHost, (unsigned)cfgPort,
+         cfgTls ? " TLS" : "", sessStateName(i));
+      any = true;
+    }
+    if (!any) ao("\n3270     no session");
     ao("\nVT100    %s", vtUp ? (vtProto == VP_SSH ? "SSH to " : "telnet to ") : "no session");
     if (vtUp) ao("%s", vtHost);
     ao("\nmemory   internal %u bytes free, PSRAM %u bytes free\n",
-       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+       (unsigned)free8(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   }
   else if (!strcmp(c, "hosts")) {
     if (!connCount) ao("no saved hosts\n");
@@ -7770,7 +8450,12 @@ static void admService() {
 void loop() {
 #if DBG_CONNECT   // DEBUG-CONNECT: log every WiFi status change (3 = connected)
   { static int lastWs = -1; int ws = (int)WiFi.status();
-    if (ws != lastWs) { DBGLOG("WiFi status %d -> %d, menu=%d mstate=%d", lastWs, ws, (int)menuMode, (int)mstate); lastWs = ws; } }
+    if (ws != lastWs) {
+      // Only joining and losing the network are saved to flash: the states in
+      // between keep changing for as long as the network is away.
+      if (ws == WL_CONNECTED || lastWs == WL_CONNECTED) DBGLOG("WiFi status %d -> %d, menu=%d mstate=%d", lastWs, ws, (int)menuMode, (int)mstate);
+      lastWs = ws;
+    } }
 #endif
   alarmService();
   admService();                        // SSH admin server (port 22)
@@ -7779,17 +8464,16 @@ void loop() {
   VirtualKeyItem item;
   while (ps2.keyboard()->getNextVirtualKey(&item, 0)) handleKey(item);
 
-  if (vtMode && !menuMode) {            // VT100 screen: keep the 3270 session alive underneath
-    if (sessionUp && client->connected()) hostRead();
+  // All 3270 sessions, also under the menu and the VT100 screen: some hosts
+  // drop a client that stops answering.
+  sessService();
+
+  if (vtMode && !menuMode) {            // VT100 screen
     vtService();
     return;
   }
 
   if (menuMode) {
-    // Keep reading the 3270 session while the menu is open (as the VT100
-    // screen does): Setup is reachable during a session, and some hosts drop
-    // a client that stops answering. The screen is redrawn when the menu closes.
-    if (sessionUp && client->connected()) hostRead();
     if (isBase(mstate) || mstate == M_DELCONF || mstate == M_DELDLG) wifiService();   // retry WiFi only on the connection screens (never while scanning / typing a password)
     menuTick();
     delay(2);
