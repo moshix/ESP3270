@@ -1,5 +1,5 @@
 /*
- * ESP3270 by Centar, Extensions by Moshix  -  Version 3.2.0 (Build75)  -  ESP3270.ino
+ * ESP3270 by Centar, Extensions by Moshix  -  Version 3.2.1 (Build76)  -  ESP3270.ino
  *
  * A TN3270 terminal emulator (IBM 3278 models 2, 3 and 4) for ESP32 VGA boards, built on the FabGL
  * library. It connects over WiFi to any TN3270 server (a Hercules console port, a TN3270 gateway, a
@@ -135,7 +135,7 @@
 #include "mbedtls/sha256.h"   // admin password hash
 #include "mbedtls/platform_util.h"   // mbedtls_platform_zeroize: wipe password digests
 #include "freertos/stream_buffer.h"
-#define ESP3270_VERSION "3.2.0"
+#define ESP3270_VERSION "3.2.1"
 
 // Keyboard-map key cap (used by the setup menu). Declared right after the includes
 // because the Arduino build inserts generated function prototypes before the
@@ -5337,7 +5337,7 @@ static void drawMenu() {
         "Alt+F8    Telnet client (VT100). Alt+F8 again: back to 3270, twice: close",
         "Alt+F9    Ping a host or IPv4 address. Ctrl+C stops",
         "Alt+F10   RPN calculator",
-        "Alt+F11   Session information: address, TLS, bytes sent and received",
+        "Alt+F11   Session information: address, traffic, memory, other sessions",
         "Alt+F12   Setup and Utility (also Ctrl+Alt+W)",
         keys,
         "",
@@ -6248,7 +6248,7 @@ static void bootSplashEnd(uint32_t shownAt) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== hercules_tn3270 version 3.2.0 build 75 ===");
+  Serial.println("\n=== hercules_tn3270 version 3.2.1 build 76 ===");
   allocBuffers();                       // before anything touches the screen buffers
   Serial.printf("reset reason: %d\n", (int)esp_reset_reason());
   initXlat();
@@ -6385,14 +6385,15 @@ static void fmtAge(char* out, size_t n, uint32_t ms) {
 }
 
 static void drawInfo() {
-  const int cols = 52, w = cols * CELL_W, fh = popFontH, lh = fh + 2;
-  const int lines = 8, h = (lines + 2) * lh + 16;
+  const int cols = 66, w = cols * CELL_W, fh = popFontH, lh = fh + 2;
+  const int others = nSess > 1 ? nSess - 1 : 1;   // rows kept for the list of other sessions
+  const int lines = 11 + others, h = (lines + 1) * lh + 12;
   int x = (COLS * CELL_W - w) / 2, y = (vpH - h) / 2;
   char b[cols + 1], t[24];
   snprintf(b, sizeof b, "Session %d information", fgSess + 1);
   int ty = ovFrame(x, y, w, h, b);
   uint32_t now = millis();
-  // each line at most 50 characters so it stays inside the window
+  // each line at most 64 characters so it stays inside the window
   canvas.setPenColor(Color::BrightCyan);
   snprintf(b, sizeof b, "Host      : %.38s", cfgHost);                      canvas.drawText(x + 8, ty + 0 * lh, b);
   snprintf(b, sizeof b, "Address   : %s  port %u", sessUp() ? netPeerIp : "-", (unsigned)cfgPort); canvas.drawText(x + 8, ty + 1 * lh, b);
@@ -6412,8 +6413,27 @@ static void drawInfo() {
   canvas.drawText(x + 8, ty + 5 * lh, b);
   if (sessUp()) fmtAge(t, sizeof t, now - netConnAt); else strlcpy(t, "-", sizeof t);
   snprintf(b, sizeof b, "Connected : %s  (%s)", t, termType());              canvas.drawText(x + 8, ty + 6 * lh, b);
+  // Internal RAM that can really be used, now and at its lowest since the start.
+  snprintf(b, sizeof b, "Memory    : %u KB free, lowest %u KB", (unsigned)(free8() / 1024),
+           (unsigned)(heap_caps_get_minimum_free_size(MEM_INT8) / 1024));
+  canvas.drawText(x + 8, ty + 7 * lh, b);
+  // The other sessions that are open or being connected.
+  canvas.setPenColor(Color::BrightCyan);
+  canvas.drawText(x + 8, ty + 8 * lh + lh / 2, "Other active sessions");
+  canvas.setPenColor(Color::White);
+  int row = 0;
+  for (int i = 0; i < nSess; i++) {
+    if (i == fgSess || !sessLive(i)) continue;
+    OnSess on(i);
+    char addr[28];                       // a long host name gives way to the port
+    int room = 26 - snprintf(addr, sizeof addr, ":%u", (unsigned)cfgPort);
+    snprintf(addr, sizeof addr, "%.*s:%u", room, cfgHost, (unsigned)cfgPort);
+    snprintf(b, sizeof b, "%d  %-18.18s  %-26.26s %-3s %-10.10s", i + 1, curConnName, addr, cfgTls ? "TLS" : "", sessStateName(i));
+    canvas.drawText(x + 8, ty + (9 + row++) * lh + lh / 2, b);
+  }
+  if (!row) canvas.drawText(x + 8, ty + 9 * lh + lh / 2, "none");
   canvas.setPenColor(Color::BrightGreen);
-  canvas.drawText(x + 8, ty + 7 * lh + 4, "Alt+F11 or any key: close");
+  canvas.drawText(x + 8, ty + (9 + others) * lh + lh, "Alt+F11 or any key: close");
 }
 
 // ---- RPN calculator (HP style: stack X, Y, Z, T) ----

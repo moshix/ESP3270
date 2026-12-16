@@ -2,7 +2,7 @@
 
 **A real IBM 3270 terminal you can build for the price of a pizza.**
 
-![Version](https://img.shields.io/badge/version-3.2.0-blue)
+![Version](https://img.shields.io/badge/version-3.2.1-blue)
 ![Sessions](https://img.shields.io/badge/live_sessions-4-brightgreen)
 ![TLS](https://img.shields.io/badge/TLS-yes-yellow)
 ![SSH](https://img.shields.io/badge/SSH-client_%26_admin-ff69b4)
@@ -25,7 +25,7 @@ the IBM 3483.
 > [Centar2007](https://github.com/centar2007/ESP3270).
 > This version adds the extensions by Moshix.
 
-Current version: **3.2.0 (Build 75)**
+Current version: **3.2.1 (Build 76)**
 
 ---
 
@@ -83,7 +83,7 @@ and your sessions keep running behind it.
 | | |
 |:---:|:---:|
 | <img src="docs/img/keypad.png" width="400" alt="AID keypad"><br>**Alt+F2: AID keypad**<br>Send any 3270 key, even ones your keyboard lacks | <img src="docs/img/ping.png" width="400" alt="Ping window"><br>**Alt+F9: Ping**<br>Is the host up? Find out without leaving your session |
-| <img src="docs/img/calculator.png" width="400" alt="RPN calculator"><br>**Alt+F10: RPN calculator**<br>HP style, with a four-level stack | <img src="docs/img/info.png" width="400" alt="Session information"><br>**Alt+F11: Session info**<br>Address, TLS, and bytes sent and received |
+| <img src="docs/img/calculator.png" width="400" alt="RPN calculator"><br>**Alt+F10: RPN calculator**<br>HP style, with a four-level stack | <img src="docs/img/info.png" width="400" alt="Session information"><br>**Alt+F11: Session info**<br>Address, security, traffic, free memory and your other active sessions |
 | <img src="docs/img/game.png" width="400" alt="Drone Picket game"><br>**Alt+F1: Drone Picket**<br>A small shooter for when the batch job takes longer | <img src="docs/img/cursor.png" width="400" alt="Cursor settings"><br>**Alt+F3: Cursor**<br>Block or underscore, blinking, dots in input fields |
 
 | Key | Opens |
